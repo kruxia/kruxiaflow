@@ -364,12 +364,15 @@ pub struct WaitForSignalSettings {
     /// The event name to wait for (matched against signal requests)
     pub event_name: String,
 
-    /// Timeout in seconds before taking the on_timeout action
-    pub timeout_seconds: u64,
+    /// Timeout in seconds before taking the on_timeout action. Absent for a
+    /// wait with no timeout, which ends only when its signal arrives
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 
-    /// Action to take when timeout occurs (default: fail)
-    #[serde(default)]
-    pub on_timeout: OnTimeout,
+    /// Action to take when timeout occurs (default: fail). Absent for a wait
+    /// with no timeout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<OnTimeout>,
 
     /// Hold a signal that arrives while this activity is not waiting, and
     /// deliver it (oldest first) when the activity next waits, instead of
@@ -395,8 +398,9 @@ impl From<kruxiaflow_core::workflow::WaitForSignalSettings> for WaitForSignalSet
     fn from(settings: kruxiaflow_core::workflow::WaitForSignalSettings) -> Self {
         Self {
             event_name: settings.event_name,
+            // A wait with no timeout has no timeout action to show
+            on_timeout: settings.timeout_seconds.map(|_| settings.on_timeout.into()),
             timeout_seconds: settings.timeout_seconds,
-            on_timeout: settings.on_timeout.into(),
             hold_early: settings.hold_early,
         }
     }
@@ -407,7 +411,7 @@ impl From<WaitForSignalSettings> for kruxiaflow_core::workflow::WaitForSignalSet
         Self {
             event_name: settings.event_name,
             timeout_seconds: settings.timeout_seconds,
-            on_timeout: settings.on_timeout.into(),
+            on_timeout: settings.on_timeout.map(Into::into).unwrap_or_default(),
             hold_early: settings.hold_early,
         }
     }
@@ -1016,15 +1020,15 @@ mod tests {
     fn test_wait_for_signal_settings_roundtrip() {
         let api = WaitForSignalSettings {
             event_name: "approval".to_string(),
-            timeout_seconds: 3600,
-            on_timeout: OnTimeout::Skip,
+            timeout_seconds: Some(3600),
+            on_timeout: Some(OnTimeout::Skip),
             hold_early: false,
         };
         let core: kruxiaflow_core::workflow::WaitForSignalSettings = api.into();
         let back: WaitForSignalSettings = core.into();
         assert_eq!(back.event_name, "approval");
-        assert_eq!(back.timeout_seconds, 3600);
-        assert_eq!(back.on_timeout, OnTimeout::Skip);
+        assert_eq!(back.timeout_seconds, Some(3600));
+        assert_eq!(back.on_timeout, Some(OnTimeout::Skip));
     }
 
     // --- ActivitySettings conversion ---
@@ -1064,8 +1068,8 @@ mod tests {
             scheduled_for: Some("2025-12-01T09:00:00Z".to_string()),
             wait_for_signal: Some(WaitForSignalSettings {
                 event_name: "done".to_string(),
-                timeout_seconds: 120,
-                on_timeout: OnTimeout::Continue,
+                timeout_seconds: Some(120),
+                on_timeout: Some(OnTimeout::Continue),
                 hold_early: false,
             }),
             ..Default::default()

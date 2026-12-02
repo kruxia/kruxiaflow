@@ -4,7 +4,8 @@ A step with `settings.wait_for_signal` stops before it runs and waits for a
 **signal**: an HTTP request sent by a person who approves something, or by
 another system. The signal can carry data, which the step reads as
 `{{SIGNAL}}`. If no signal arrives in time, the step fails, is skipped, or
-runs anyway, as you choose.
+runs anyway, as you choose. A wait can also have no time limit, and last
+until its signal arrives.
 
 > **Which version this describes.** This page describes v0.12.5. In v0.12.4
 > and earlier:
@@ -20,6 +21,11 @@ runs anyway, as you choose.
 > already exists" as soon as it was signaled
 > ([#29](https://github.com/kruxia/kruxiaflow/issues/29)). `hold_early` is new
 > in v0.12.4.
+>
+> A wait with no timeout is newer than v0.12.6: up to that version
+> `timeout_seconds` is required, and a definition without it is refused with
+> ``missing field `timeout_seconds` ``
+> ([#70](https://github.com/kruxia/kruxiaflow/issues/70)).
 
 ---
 
@@ -74,7 +80,7 @@ stateDiagram-v2
     waiting --> skipped: timeout, on_timeout skip
     pending --> running: a worker claims it
     running --> completed
-    waiting --> failed: signal arrives, LLM budget exceeded
+    waiting --> failed: signal arrives, budget reached
     running --> failed: error, no retries left
 ```
 
@@ -183,8 +189,8 @@ fields:
 | Field             | Required | Meaning                                                                                                                                                            |
 |-------------------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `event_name`      | yes      | The name a signal must carry. A signal with another name doesn't end the wait.                                                                                     |
-| `timeout_seconds` | yes      | How long to wait, in seconds, counted from when the step starts waiting.                                                                                           |
-| `on_timeout`      | no       | What happens when the time runs out: `fail` (the default), `skip` or `continue`.                                                                                   |
+| `timeout_seconds` | no       | How long to wait, in seconds, counted from when the step starts waiting. Left out, the wait has no timeout (see [Waits with no timeout](#waits-with-no-timeout)).  |
+| `on_timeout`      | no       | What happens when the time runs out: `fail` (the default), `skip` or `continue`. Only with `timeout_seconds`.                                                      |
 | `hold_early`      | no       | `true` keeps a signal that arrives while the step isn't waiting, for its next wait (see [Signals that arrive early](#signals-that-arrive-early)). Default `false`. |
 
 | `on_timeout`     | The step                                                                     | The workflow                                    |
@@ -199,11 +205,12 @@ dependencies are done, or as soon as the workflow starts if it has none.
 Mistakes in the setting are refused when the workflow is deployed, with a
 `422 VALIDATION_ERROR`:
 
-| Mistake                                | Error (in `error.details.field_errors.definition`)                       |
-|----------------------------------------|--------------------------------------------------------------------------|
-| `wait_for_signal: approval` (a string) | `invalid type: string "approval", expected struct WaitForSignalSettings` |
-| `timeout_seconds` missing              | ``missing field `timeout_seconds` ``                                     |
-| An unknown `on_timeout`                | ``unknown variant `retry`, expected one of `continue`, `skip`, `fail` `` |
+| Mistake                                | Error (in `error.details.field_errors.definition`)                                                                                                                                 |
+|----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `wait_for_signal: approval` (a string) | `invalid type: string "approval", expected struct WaitForSignalSettings`                                                                                                           |
+| `event_name` missing                   | ``missing field `event_name` ``                                                                                                                                                    |
+| `on_timeout` without `timeout_seconds` | ``wait_for_signal for event '<event_name>' sets `on_timeout` without `timeout_seconds`: a wait with no timeout never times out, so remove `on_timeout` or add `timeout_seconds` `` |
+| An unknown `on_timeout`                | ``unknown variant `retry`, expected one of `continue`, `skip`, `fail` ``                                                                                                           |
 
 ---
 
@@ -211,13 +218,19 @@ Mistakes in the setting are refused when the workflow is deployed, with a
 
 - The step's status is `waiting` and the workflow's is `running`. The step's
   `started_at` is when the wait began.
-- Nothing is queued: no worker is busy, and nothing is spent. A budget check
-  for the step happens when the wait ends, not when it begins.
-- The wait is a row in PostgreSQL, so it survives restarts. Stop and start
-  `kruxiaflow serve`, send the signal, and the workflow carries on. A timeout
-  that passes while the server is down takes effect once it is back.
+- Nothing is queued: no worker is busy, and nothing is spent. A step whose
+  budget is already reached when it would begin to wait fails instead of
+  waiting; otherwise the budget is checked when the wait ends, against what
+  has been spent by then.
+- The wait is a row in PostgreSQL, so it survives restarts, with or without a
+  timeout. Stop and start `kruxiaflow serve` (and any worker), send the
+  signal, and the workflow carries on. A timeout that passes while the server
+  is down takes effect once it is back.
 - A workflow-level `settings.timeout`, if the definition sets one, still
   applies while a step waits.
+- If the workflow ends while a step is still waiting (its `settings.timeout`
+  passes, or its budget is reached), the wait is closed. A signal sent
+  afterwards gets `"signaled": false` with the reason `workflow_ended`.
 
 ### Finding waiting workflows
 
@@ -501,6 +514,36 @@ is skipped. Either way the workflow completes. See
 With `on_timeout: continue`, the step runs with `SIGNAL` set to `null`, so its
 templates must handle that ([see above](#writing-templates-that-work-when-signal-is-null)).
 
+### Waits with no timeout
+
+Leave `timeout_seconds` out and the wait has no time limit. It ends when a
+signal with its `event_name` arrives, however long that takes:
+
+```yaml
+settings:
+  wait_for_signal:
+    event_name: decision
+```
+
+Use it when the wait is for a person's decision and no deadline was chosen: a
+very large `timeout_seconds` would state a limit nobody meant. Everything else
+works as it does with a timeout: the wait survives restarts, `hold_early`
+holds signals that arrive early, `{{SIGNAL}}` is the signal's data, and in a
+loop the step waits again in every round.
+
+- `on_timeout` has no meaning without a timeout. A definition that gives
+  `on_timeout` and no `timeout_seconds` is refused when it is deployed (see
+  [The wait_for_signal Setting](#the-wait_for_signal-setting)).
+- The step's `ActivityWaiting` event carries `"timeout_seconds": null` and
+  `"on_timeout": null`.
+- The workflow stays `running` for as long as the step waits. Nothing but the
+  signal ends the wait itself; the workflow around it can still end, by its
+  own `settings.timeout` or because its budget is reached, and then the wait
+  is closed. There is no request that cancels a workflow, so a wait that
+  should be given up is ended by signaling it: let the signal's `data` say so
+  (for example `{"decision": "withdrawn"}`) and let the step, or a condition
+  on a later step, act on it.
+
 ---
 
 ## Waits Inside Loops
@@ -590,6 +633,10 @@ the step waits once per round, when the round reaches it.
 
 - **Timeouts are checked periodically**, not at the exact second (see
   [Timeouts](#timeouts)).
+- **A workflow cannot be cancelled.** A wait with no timeout keeps its
+  workflow `running` until it is signaled, or until the workflow's own
+  `settings.timeout` or budget ends it (see
+  [Waits with no timeout](#waits-with-no-timeout)).
 - **One step, one event name.** A step waits for a single `event_name`, and
   the REST endpoint signals one step at a time (`activity_key` is required).
 

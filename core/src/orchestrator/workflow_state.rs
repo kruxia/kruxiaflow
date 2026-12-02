@@ -217,14 +217,46 @@ pub async fn load_workflow_definition_by_id(
     Ok(definition)
 }
 
+/// A workflow's budget as its row records it: the limit fixed at submission
+/// and the cost recorded so far.
+///
+/// Read with the workflow's state, in the same query, so that checking a
+/// budget before scheduling an activity costs no extra round trip (#62).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorkflowBudget {
+    /// `workflows.budget_limit_usd`: the submission's limit, or the
+    /// definition's `settings.budget.limit`. `None`: no workflow budget
+    pub limit: Option<Decimal>,
+    /// `workflows.total_cost_usd`: the sum of the workflow's `activity_costs`
+    /// rows, kept by a trigger. The orchestrator adds what it records itself
+    /// during a pass, so the figure stays current within it
+    pub recorded_cost: Decimal,
+}
+
+impl WorkflowBudget {
+    /// The limit, if the recorded cost has reached it: nothing is left to spend
+    pub fn reached(&self) -> Option<Decimal> {
+        self.limit.filter(|limit| self.recorded_cost >= *limit)
+    }
+}
+
 /// Load materialized state from workflows table (O(1))
 /// Reconstructs WorkflowState from table columns (1:1 mapping with struct)
 pub async fn load_materialized_state(
     tx: &mut PgConnection,
     workflow_id: Uuid,
 ) -> Result<WorkflowState> {
+    Ok(load_materialized_state_and_budget(tx, workflow_id).await?.0)
+}
+
+/// [`load_materialized_state`], with the workflow's budget from the same row
+pub async fn load_materialized_state_and_budget(
+    tx: &mut PgConnection,
+    workflow_id: Uuid,
+) -> Result<(WorkflowState, WorkflowBudget)> {
     let row = sqlx::query!(
-        r#"SELECT id, definition_name, status AS "status: WorkflowStatus", activities, state_data, input, error_message
+        r#"SELECT id, definition_name, status AS "status: WorkflowStatus", activities, state_data, input, error_message,
+                  budget_limit_usd, total_cost_usd
            FROM workflows WHERE id = $1"#,
         workflow_id
     )
@@ -235,16 +267,24 @@ pub async fn load_materialized_state(
     let activities: HashMap<String, ActivityState> = serde_json::from_value(row.activities)
         .map_err(|e| OrchestratorError::StateDeserialization(e.to_string()))?;
 
+    let budget = WorkflowBudget {
+        limit: row.budget_limit_usd,
+        recorded_cost: row.total_cost_usd.unwrap_or(Decimal::ZERO),
+    };
+
     // Reconstruct WorkflowState from columns (1:1 mapping)
-    Ok(WorkflowState {
-        workflow_id: row.id,
-        definition_name: row.definition_name,
-        status: row.status,
-        activities,
-        state_data: row.state_data,
-        input: row.input,
-        error_message: row.error_message,
-    })
+    Ok((
+        WorkflowState {
+            workflow_id: row.id,
+            definition_name: row.definition_name,
+            status: row.status,
+            activities,
+            state_data: row.state_data,
+            input: row.input,
+            error_message: row.error_message,
+        },
+        budget,
+    ))
 }
 
 /// Save updated state to workflows table

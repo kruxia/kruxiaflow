@@ -501,7 +501,7 @@ mod tests {
                 activity_key: key.to_string(),
                 event_name: "go".to_string(),
                 on_timeout: OnTimeout::Fail,
-                timeout_seconds: 300,
+                timeout_seconds: Some(300),
                 iteration: None,
             })
             .await

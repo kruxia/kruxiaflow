@@ -14,8 +14,10 @@ pub struct ActivitySubscription {
     pub workflow_id: Uuid,
     pub activity_key: String,
     pub event_name: String,
+    /// What the timeout does; unused by a wait with no timeout
     pub on_timeout: OnTimeout,
-    pub timeout_at: DateTime<Utc>,
+    /// When the wait times out; `None` for a wait with no timeout
+    pub timeout_at: Option<DateTime<Utc>>,
     pub signal_data: Option<Value>,
     pub created_at: DateTime<Utc>,
     /// Loop round of the waiting activity (None outside loops)
@@ -28,8 +30,11 @@ pub struct NewSubscription {
     pub workflow_id: Uuid,
     pub activity_key: String,
     pub event_name: String,
+    /// What the timeout does; unused by a wait with no timeout
     pub on_timeout: OnTimeout,
-    pub timeout_seconds: u64,
+    /// How long the wait lasts, from now; `None` for a wait with no timeout,
+    /// which ends only when its signal arrives
+    pub timeout_seconds: Option<u64>,
     /// Loop round of the waiting activity (None outside loops); the events
     /// this subscription produces carry it
     pub iteration: Option<i32>,

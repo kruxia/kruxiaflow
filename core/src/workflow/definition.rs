@@ -852,22 +852,87 @@ pub struct ActivitySettings {
 
 /// Settings for activities that wait for external signals
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    try_from = "wait_for_signal_fields::WaitForSignalSettings",
+    into = "wait_for_signal_fields::WaitForSignalSettings"
+)]
 pub struct WaitForSignalSettings {
     /// The event name to wait for (matched against signal requests)
     pub event_name: String,
 
-    /// Timeout in seconds before taking the on_timeout action
-    pub timeout_seconds: u64,
+    /// Timeout in seconds before taking the on_timeout action. `None` is a
+    /// wait with no timeout: it ends only when its signal arrives (#70)
+    pub timeout_seconds: Option<u64>,
 
-    /// Action to take when timeout occurs (default: fail)
-    #[serde(default)]
+    /// Action to take when timeout occurs (default: fail). Never taken by a
+    /// wait with no timeout, which a definition cannot give one
     pub on_timeout: OnTimeout,
 
     /// Hold a signal that arrives while this activity is not waiting, and
     /// deliver it (oldest first) when the activity next waits, instead of
     /// refusing it (default: false)
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_early: bool,
+}
+
+/// [`WaitForSignalSettings`] as a definition writes it.
+mod wait_for_signal_fields {
+    use super::OnTimeout;
+    use serde::{Deserialize, Serialize};
+
+    /// `on_timeout` is optional here so that giving it without
+    /// `timeout_seconds` can be told from leaving it out, and refused: it
+    /// would describe a timeout the wait doesn't have. It is written back
+    /// only for a wait with a timeout, so a wait with none reads as it was
+    /// deployed.
+    ///
+    /// Named as the settings are, in a module of its own, because serde's
+    /// errors name the struct they expected ("expected struct
+    /// WaitForSignalSettings").
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct WaitForSignalSettings {
+        pub(super) event_name: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) timeout_seconds: Option<u64>,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) on_timeout: Option<OnTimeout>,
+
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub(super) hold_early: bool,
+    }
+}
+use wait_for_signal_fields::WaitForSignalSettings as WaitForSignalFields;
+
+impl TryFrom<WaitForSignalFields> for WaitForSignalSettings {
+    type Error = String;
+
+    fn try_from(fields: WaitForSignalFields) -> Result<Self, Self::Error> {
+        if fields.timeout_seconds.is_none() && fields.on_timeout.is_some() {
+            return Err(format!(
+                "wait_for_signal for event '{}' sets `on_timeout` without `timeout_seconds`: \
+                 a wait with no timeout never times out, so remove `on_timeout` or add `timeout_seconds`",
+                fields.event_name
+            ));
+        }
+        Ok(Self {
+            event_name: fields.event_name,
+            timeout_seconds: fields.timeout_seconds,
+            on_timeout: fields.on_timeout.unwrap_or_default(),
+            hold_early: fields.hold_early,
+        })
+    }
+}
+
+impl From<WaitForSignalSettings> for WaitForSignalFields {
+    fn from(settings: WaitForSignalSettings) -> Self {
+        Self {
+            event_name: settings.event_name,
+            on_timeout: settings.timeout_seconds.map(|_| settings.on_timeout),
+            timeout_seconds: settings.timeout_seconds,
+            hold_early: settings.hold_early,
+        }
+    }
 }
 
 /// Action to take when a signal wait times out

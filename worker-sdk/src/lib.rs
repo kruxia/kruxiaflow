@@ -70,6 +70,13 @@
 //! an explicit `cost_usd`. Failures spend money too: attach usage to
 //! [`ActivityError`] so failed attempts are budget-counted.
 //!
+//! The engine enforces budgets on what has been reported. Once a workflow's
+//! recorded cost reaches its budget (or an activity's reaches its own) and
+//! the budget's action is `abort`, no further activity is scheduled and a
+//! retry is withdrawn. An activity that is already running is not
+//! interrupted: the engine learns its cost when it reports, so a worker that
+//! must stop part-way through a long activity counts its own spend.
+//!
 //! # Failure semantics
 //!
 //! Handlers return `Result<ActivityResult, ActivityError>`. Construct errors

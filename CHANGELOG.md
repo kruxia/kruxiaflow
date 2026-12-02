@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A wait for a signal can have no timeout**
+  ([#70](https://github.com/kruxia/kruxiaflow/issues/70)).
+  `wait_for_signal.timeout_seconds` is now optional. Without it the wait
+  lasts until a signal with its `event_name` arrives: nothing expires it, and
+  it holds across restarts as a timed wait does. `hold_early`, `{{SIGNAL}}`
+  and loops work with it unchanged. A definition no longer has to state a
+  limit nobody chose.
+  - `on_timeout` without `timeout_seconds` is refused at deployment, with a
+    message that says so: it would describe a timeout the wait doesn't have.
+  - Migration `20261202000001` makes
+    `activity_event_subscriptions.timeout_at` nullable; NULL is a wait with no
+    timeout. Its down migration gives such waits a deadline 100 years after
+    they began.
+  - The `ActivityWaiting` event carries `"timeout_seconds": null` and
+    `"on_timeout": null` for such a wait.
+  - **API:** `WaitForSignalSettings::timeout_seconds` and
+    `NewSubscription::timeout_seconds` are `Option<u64>`, and
+    `ActivitySubscription::timeout_at` is `Option<DateTime<Utc>>`. In the
+    REST API's definition schema, `timeout_seconds` and `on_timeout` are
+    optional, and both are absent for a wait with no timeout.
+
+### Changed
+
+- **A step whose budget is already reached fails instead of starting to
+  wait for a signal.** The budget was checked only when the wait ended.
+- **A workflow that ends closes the signal waits it still has open.** A wait
+  left open by a workflow that failed around it (its `settings.timeout`, or
+  its budget) stayed until it timed out, and a signal sent meanwhile was
+  answered `"signaled": true` although nothing could run. The wait is now
+  removed when the workflow completes or fails, and the signal is refused
+  with `workflow_ended`.
+
+### Fixed
+
+- **A budget stops activities run by any worker, not only the built-in LLM
+  activities** ([#62](https://github.com/kruxia/kruxiaflow/issues/62)). The
+  only budget check ran for `llm_prompt` and `embedding`. An external
+  worker's reported cost was recorded and counted in the workflow's total,
+  but nothing compared it with a limit, so a workflow of external activities
+  completed however far over its budget it was. With `action: abort`:
+  - **Before any activity is scheduled**, and before any retry runs, the cost
+    recorded so far is compared with the limits: the workflow's cost with the
+    workflow's limit, the activity's own cost with its
+    `settings.budget.limit`. Once a limit is reached the activity is not
+    queued: it fails with `Budget exceeded before execution: ...`, a
+    zero-cost `abort` row records the refusal, and a requeued retry is
+    withdrawn. A limit is reached when the cost equals or passes it.
+  - **When recorded cost reaches the workflow's limit and work is still
+    outstanding** (activities queued, running or waiting for a signal), the
+    workflow fails at once with `error_code: BUDGET_EXCEEDED`, and queued
+    activities no worker has claimed are withdrawn. If the completion that
+    reached the limit was the workflow's last step, the workflow completes.
+  - `activity_costs.budget_exceeded` is now set on the cost rows that reach
+    a budget, under either action. It was always `false`.
+  - An activity that is already running is still not interrupted: its cost
+    is known when it reports.
+  - **This also changes workflows that mix LLM and other activities:** a
+    step after the budget is reached is now refused whatever it is (an
+    `http_request` that posts the result, for example), where before only an
+    LLM step was.
+- **A budget limit given only at submission is enforced.** With
+  `budget_limit_usd` on the MCP server's `submit_workflow` and no
+  `settings.budget` in the definition there was no action to apply, so the
+  limit was recorded and never enforced, for LLM activities included. The
+  action now defaults to `abort`, as it does inside `settings.budget`.
+
+### Upgrading
+
+- **Run the migration before starting the new version**, as usual: a wait
+  with no timeout cannot be stored until `timeout_at` is nullable.
+- **Workflows with a budget and `action: abort` (the default) can now fail
+  where they completed before**: when a non-LLM step would run after the
+  limit is reached, or when the limit was given only at submission. Use
+  `action: continue` to record without enforcing.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed

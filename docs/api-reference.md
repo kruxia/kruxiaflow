@@ -548,6 +548,11 @@ Sends a signal to a waiting activity within a workflow. For the
 `wait_for_signal` setting, timeouts, and how the activity reads the data
 (`{{SIGNAL}}`), see [Signals: Human-in-the-Loop Waits](signals.md).
 
+A wait's `timeout_seconds` is optional. A wait declared without it has no
+timeout: it stays open until a signal with its `event_name` arrives, or until
+its workflow ends. Its definition may not give `on_timeout`; one that does is
+refused at deployment with a `422 VALIDATION_ERROR`.
+
 **Request Body**:
 ```json
 {
@@ -567,8 +572,10 @@ Sends a signal to a waiting activity within a workflow. For the
 A wait takes one signal, with or without `data`. Once a signal has been
 accepted, another signal for the same wait gets `"signaled": false` (its
 `data` is not used), and so does a signal for a wait whose timeout has
-already expired. A 500 response means the signal was not taken (the wait is
-still open), so it can be retried.
+already expired. When a workflow ends, the waits it still has open are closed:
+a signal for one gets `"signaled": false` with the reason `workflow_ended`.
+A 500 response means the signal was not taken (the wait is still open), so it
+can be retried.
 
 **Response** (200 OK):
 ```json
@@ -1031,7 +1038,10 @@ Content-Type: application/json
   recorded as one cost row. With `usage`: cost **not covered by the entries**
   (e.g., a paid non-LLM API) — never repeat entry costs here.
 - `usage` - Optional, one entry per LLM call made inside the activity. Each
-  entry becomes an `activity_costs` row that counts against budgets. Per entry:
+  entry becomes an `activity_costs` row that counts against budgets. Once the
+  recorded cost reaches a budget whose action is `abort`, no further activity
+  is scheduled (see [Budget Configuration](budget-configuration.md#budget-enforcement-behavior)).
+  Per entry:
   - `provider`, `model` - Required, matched against the `llm_models` catalog
   - `input_tokens` - Prompt tokens, including cache reads
   - `output_tokens` - Completion tokens
@@ -1093,7 +1103,8 @@ Content-Type: application/json
 - `cost_usd`, `usage` - Optional, same semantics as on completion. A failed
   attempt that made LLM calls still spent the money; it is recorded under the
   failing attempt number **before** any retry is scheduled, so the retry's
-  budget check already sees the spend.
+  budget check already sees the spend: if it reaches a budget whose action is
+  `abort`, the retry is withdrawn and the activity fails.
 
 **Response** (200 OK):
 ```json
