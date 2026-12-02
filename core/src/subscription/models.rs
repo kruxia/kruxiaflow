@@ -88,7 +88,7 @@ pub enum SignalRefusal {
     UnknownWorkflow,
     /// The workflow has no activity with this key that waits for this event
     UnknownActivity,
-    /// The workflow has completed or failed
+    /// The workflow has completed, failed or been cancelled
     WorkflowEnded,
     /// The activity already holds [`MAX_HELD_SIGNALS`] signals for this event
     HoldLimit,

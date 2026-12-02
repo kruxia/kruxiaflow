@@ -106,7 +106,7 @@ impl SubscriptionService for PostgresSubscriptionService {
         let Some(row) = row else {
             return Ok(SignalOutcome::Refused(SignalRefusal::UnknownWorkflow));
         };
-        if matches!(row.status.as_str(), "completed" | "failed") {
+        if matches!(row.status.as_str(), "completed" | "failed" | "cancelled") {
             return Ok(SignalOutcome::Refused(SignalRefusal::WorkflowEnded));
         }
         let wait = row

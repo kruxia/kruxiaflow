@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A workflow can be cancelled.**
+  `POST /api/v1/workflows/{workflow_id}/cancel`, with an optional
+  `{"reason": "..."}`, ends a workflow that has not ended. Its status becomes
+  `cancelled`, a new status, and its `error_message`
+  `Workflow cancelled[: reason]`.
+  - Nothing more is scheduled. Queued activities no worker has claimed are
+    withdrawn, open signal waits are closed, and activities that had not
+    started become `skipped`.
+  - **Activities that are already running are not interrupted.** They finish
+    on their own, and their outputs and cost are recorded. One that fails
+    afterwards is not retried, and one whose worker never reports is failed
+    when its timeout passes.
+  - The request answers `202` with `"outcome": "requested"`: the orchestrator
+    applies it in order with the workflow's other events, normally within
+    milliseconds. A workflow that has completed or failed answers `409`, one
+    already cancelled `200`, and one that completes before the request is
+    applied keeps its status.
+  - A cancelled workflow releases its `unique_key`, as a failed one does.
+  - The MCP server has the `cancel_workflow` tool again, on the same service.
+  - A new event type, `WorkflowCancelled`, on the event stream and the
+    WebSocket filter. Migrations `20261202000002` (the `cancelled` status
+    and the event type) and `20261202000003` (the `unique_key` index).
+  - **API:** `WorkflowStatus::Cancelled`, `WorkflowStatus::is_terminal`,
+    `WorkflowEventType::WorkflowCancelled`,
+    `WorkflowService::cancel_workflow`. Code that matches on the status or
+    the event type exhaustively needs the new arm.
 - **A wait for a signal can have no timeout**
   ([#70](https://github.com/kruxia/kruxiaflow/issues/70)).
   `wait_for_signal.timeout_seconds` is now optional. Without it the wait
@@ -43,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **No new attempt of an activity runs once its workflow has ended.** A
+  workflow failed from outside its activities (its `settings.timeout`, its
+  budget) left its running activities alone, but one that then failed
+  retryably was retried, and one whose worker stopped reporting was requeued
+  when its timeout passed. Both are now final for a workflow that has
+  completed, failed or been cancelled.
 - **A budget stops activities run by any worker, not only the built-in LLM
   activities** ([#62](https://github.com/kruxia/kruxiaflow/issues/62)). The
   only budget check ran for `llm_prompt` and `embedding`. An external
@@ -77,8 +109,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
-- **Run the migration before starting the new version**, as usual: a wait
-  with no timeout cannot be stored until `timeout_at` is nullable.
+- **Run the migrations before starting the new version**, as usual: a wait
+  with no timeout cannot be stored until `timeout_at` is nullable, and a
+  workflow cannot be cancelled until the status exists.
+- **Clients that read a workflow's status must expect `cancelled`**, and
+  event consumers `WorkflowCancelled`. An older process cannot read either,
+  so upgrade every process before cancelling a workflow. PostgreSQL cannot
+  remove an enum value: the down migration turns cancelled workflows into
+  failed ones and deletes their `WorkflowCancelled` events, and the values
+  stay in their types.
 - **Workflows with a budget and `action: abort` (the default) can now fail
   where they completed before**: when a non-LLM step would run after the
   limit is reached, or when the limit was given only at submission. Use

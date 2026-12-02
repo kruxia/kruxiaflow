@@ -529,9 +529,36 @@ pub fn apply_event_to_state(state: &mut WorkflowState, event: &WorkflowEvent) ->
             }
         }
         WorkflowEventType::WorkflowCompleted => {
-            state.status = WorkflowStatus::Completed;
+            // A cancelled workflow stays cancelled
+            if state.status != WorkflowStatus::Cancelled {
+                state.status = WorkflowStatus::Completed;
+            }
+        }
+        WorkflowEventType::WorkflowCancelled => {
+            // A cancel request ends a workflow that has not ended. One that
+            // arrives after the workflow completed or failed changes nothing:
+            // the request lost the race, and the status that was reached
+            // stands. A replay finds the workflow already cancelled.
+            if !state.status.is_terminal() {
+                state.status = WorkflowStatus::Cancelled;
+                if state.error_message.is_none() {
+                    state.error_message =
+                        Some(match event.payload.get("reason").and_then(|v| v.as_str()) {
+                            Some(reason) if !reason.trim().is_empty() => {
+                                format!("Workflow cancelled: {reason}")
+                            }
+                            _ => "Workflow cancelled".to_string(),
+                        });
+                }
+            }
         }
         WorkflowEventType::WorkflowFailed => {
+            // A cancelled workflow stays cancelled: a failure from outside
+            // (its timeout, its budget) that was already on its way when the
+            // cancel was processed does not turn it into a failed one
+            if state.status == WorkflowStatus::Cancelled {
+                return Ok(());
+            }
             state.status = WorkflowStatus::Failed;
             // Persist the workflow-level reason so dead-letters are
             // self-explaining even when no activity ever ran (e.g. timeout

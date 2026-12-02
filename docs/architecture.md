@@ -2068,6 +2068,76 @@ still dedupe. Event types that carry no attempt keep one-slot idempotency
 occupy the activity's only `ActivityFailed` slot and the terminal failure
 event would be silently dropped — the workflow could never fail live.
 
+### Workflow Cancellation
+
+`POST /api/v1/workflows/{id}/cancel` (and the MCP `cancel_workflow` tool)
+ends a workflow that has not ended, with the status `cancelled`.
+`WorkflowService::cancel_workflow` only publishes a `WorkflowCancelled`
+event; the orchestrator is still the single writer of workflow state, and
+applies the event in order with the workflow's other events.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API Server
+    participant S as Event Stream
+    participant O as Orchestrator
+    participant Q as Activity Queue
+    participant W as Worker
+
+    C->>A: POST /api/v1/workflows/ID/cancel
+    A->>S: publish WorkflowCancelled
+    A-->>C: 202, outcome requested
+    S->>O: WorkflowCancelled
+    O->>O: status cancelled, unstarted activities skipped
+    O->>Q: withdraw rows no worker has claimed
+    O->>O: close signal waits, discard held signals
+    W->>A: complete or fail a running activity
+    A->>S: publish ActivityCompleted or ActivityFailed
+    S->>O: record outputs and cost, schedule nothing
+```
+
+- **Applying it** (`apply_event_to_state`): a workflow that is not terminal
+  becomes `Cancelled`, with `Workflow cancelled[: reason]` as its
+  `error_message`. A request that arrives after the workflow completed or
+  failed changes nothing, and a `WorkflowCompleted` or `WorkflowFailed` that
+  arrives after the cancellation does not replace it: the first terminal
+  status stands. The API reads the status only to answer the caller (404,
+  409 for a workflow that has ended, 200 for one already cancelled); the
+  event has one dedup slot per workflow, so repeated requests publish once.
+- **Terminal handling**: `cancelled` is terminal (`WorkflowStatus::is_terminal`),
+  so every later pass skips scheduling. The pass that processes
+  `WorkflowCancelled` withdraws the queue rows no worker has claimed
+  (`cancel_workflow_pending`, as for a workflow failed from outside), discards
+  held signals and closes open signal waits. It then marks as `Skipped` every
+  activity that had not started: `NotScheduled`, `Waiting`, and `Pending`
+  ones whose queue row is not `running`.
+- **Running activities are not interrupted.** There is no hot cancellation:
+  the worker is not told, and its heartbeats are accepted. The activity stays
+  `Pending` in state, so its `ActivityCompleted` or `ActivityFailed` passes
+  the duplicate guard and its outputs and cost are recorded; the terminal
+  check then stops the pass before anything is scheduled.
+- **No new attempt runs for an ended workflow.** The queue decides retries
+  before the orchestrator sees a failure and does not know the workflow has
+  ended, so a retryable failure is requeued; the orchestrator withdraws that
+  row (`retry_in_ended_workflow`) and the failure is terminal. If a worker
+  claimed the retry first, that attempt is in flight like any other and is
+  left to report. A running activity that never reports is failed, not
+  reset, when its timeout passes: `reclaim_stale_activities` does not requeue
+  an activity whose workflow is completed, failed or cancelled. Both hold for
+  a workflow failed from outside (its timeout, its budget) as well.
+- **`unique_key`** is released by a cancelled workflow as by a failed one
+  (the partial unique index excludes both).
+
+**Why**: a workflow could only end by completing, failing or timing out. A
+wait with no timeout (#70) made that pressing: a workflow waiting for a
+decision nobody would make stayed `running` for good. `cancelled` is a status
+of its own, not `failed`, so that a deliberate stop reads as one in lists,
+filters and dashboards. Running activities are left alone because stopping
+one safely needs the worker's cooperation, and an activity cut off part-way
+may have spent money or changed something that its report would have
+recorded.
+
 ### Workflow State Management
 
 **Materialized State Approach**: Current workflow state is stored in `workflows.state_data` JSONB column for O(1) access:
@@ -3063,7 +3133,8 @@ refused at deployment (`WaitForSignalSettings` is deserialized through
 `WaitForSignalFields`, where `on_timeout` is optional, so "given" can be told
 from "left out"), and it is not written back for such a wait.
 
-When a workflow ends (`WorkflowCompleted` or `WorkflowFailed`), the
+When a workflow ends (`WorkflowCompleted`, `WorkflowFailed` or
+`WorkflowCancelled`), the
 orchestrator deletes the subscription rows it still has (`close_waits`), with
 its held signals. A timed wait left open by a workflow that failed around it
 used to stay until it expired; one with no timeout would stay for good, and
@@ -3086,7 +3157,8 @@ held where the next wait finds it. Without the lock, a signal could be held
 just after its wait opened and stay held while the activity waited.
 
 An activity holds at most 100 signals per event name (`MAX_HELD_SIGNALS`);
-`WorkflowCompleted` / `WorkflowFailed` discard what is still held, and the
+`WorkflowCompleted` / `WorkflowFailed` / `WorkflowCancelled` discard what is
+still held, and the
 rows cascade with the workflow.
 
 **Why**: a loop that waits for input each round is not waiting while the

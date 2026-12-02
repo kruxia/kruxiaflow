@@ -999,6 +999,69 @@ async fn handle_activity_failed(
     Ok(true) // Retry already requeued by the queue
 }
 
+/// Handle a failed attempt of an activity whose workflow has already ended
+/// (cancelled, or failed from outside the activity flow).
+///
+/// The queue decides retries before the orchestrator sees the failure, and it
+/// does not know the workflow has ended: a retryable failure has already been
+/// requeued. That retry is withdrawn here, and the failure is then terminal.
+/// If a worker has claimed the retry before it could be withdrawn, that
+/// attempt is in flight like any other running activity: it is left to
+/// finish, and the activity stays pending so its report is recorded.
+///
+/// Returns true if the event is fully handled (an attempt is in flight),
+/// false if the activity fails permanently.
+async fn retry_in_ended_workflow(
+    state: &mut super::workflow_state::WorkflowState,
+    event: &WorkflowEvent,
+    activity_queue: &Arc<dyn ActivityQueue>,
+) -> Result<bool> {
+    let will_retry = event
+        .payload
+        .get("will_retry")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !will_retry {
+        return Ok(false);
+    }
+    let activity_key = event
+        .activity_key
+        .as_ref()
+        .ok_or_else(|| super::OrchestratorError::MissingActivityKey)?;
+
+    let withdrawn = activity_queue
+        .cancel_pending(state.workflow_id, activity_key, event.iteration)
+        .await?;
+    if withdrawn {
+        tracing::info!(
+            workflow_id = %state.workflow_id,
+            activity_key = %activity_key,
+            status = %state.status,
+            "Withdrew the retry of an activity whose workflow has ended"
+        );
+        return Ok(false);
+    }
+
+    tracing::warn!(
+        workflow_id = %state.workflow_id,
+        activity_key = %activity_key,
+        status = %state.status,
+        "Workflow has ended but the retry was already claimed; allowing in-flight attempt"
+    );
+    if let Some(activity_state) = state.activities.get_mut(activity_key) {
+        let error_message = event
+            .payload
+            .get("error_message")
+            .or_else(|| event.payload.get("error"))
+            .and_then(|e| e.as_str())
+            .unwrap_or("Unknown error");
+        activity_state.set_error(error_message.to_string());
+        activity_state.increment_attempt();
+        activity_state.status = WorkflowActivityStatus::Pending;
+    }
+    Ok(true)
+}
+
 /// Process a workflow event and advance workflow execution.
 ///
 /// # Methodology
@@ -1512,17 +1575,25 @@ pub async fn process_workflow_event(
         }
 
         let retry_start = std::time::Instant::now();
-        let retry_handled = handle_activity_failed(
-            &mut state,
-            &definition,
-            &workflow_budget,
-            event,
-            event_source,
-            activity_queue,
-            &config.pool,
-            &config.secrets,
-        )
-        .await?;
+        let retry_handled = if state.status.is_terminal() {
+            // The workflow has ended (cancelled, or failed from outside)
+            // while this attempt was running. The queue has already requeued
+            // a retry if the failure allowed one; nothing more runs for an
+            // ended workflow, so the retry is withdrawn.
+            retry_in_ended_workflow(&mut state, event, activity_queue).await?
+        } else {
+            handle_activity_failed(
+                &mut state,
+                &definition,
+                &workflow_budget,
+                event,
+                event_source,
+                activity_queue,
+                &config.pool,
+                &config.secrets,
+            )
+            .await?
+        };
 
         if retry_handled {
             // Retry scheduled, or a template failure in flight - save state
@@ -1741,13 +1812,10 @@ pub async fn process_workflow_event(
     }
 
     // 3.6. Early exit for terminal workflow states
-    // If workflow is already Completed or Failed, skip all scheduling logic
+    // If workflow is already Completed, Failed or Cancelled, skip all scheduling logic
     // This prevents errors in scheduling from blocking workflow state persistence
     // and avoids scheduling activities for workflows that should not run anymore
-    let is_terminal = matches!(
-        state.status,
-        WorkflowStatus::Completed | WorkflowStatus::Failed
-    );
+    let is_terminal = state.status.is_terminal();
 
     if is_terminal {
         tracing::info!(
@@ -1758,27 +1826,79 @@ pub async fn process_workflow_event(
         );
 
         // A workflow failed from outside the activity flow (e.g. the workflow
-        // timeout with nothing claimed) may still have unclaimed queue rows;
-        // cancel them so a worker that comes back later doesn't execute (and
-        // spend) work for a dead workflow. Gated on the WorkflowFailed event
-        // itself so replays of other events don't re-run the sweep; the
+        // timeout with nothing claimed), or cancelled, may still have
+        // unclaimed queue rows; cancel them so a worker that comes back later
+        // doesn't execute (and spend) work for a dead workflow. Rows a worker
+        // has claimed are left: a running activity finishes on its own, and
+        // what it reports is still recorded. Gated on the event that ends
+        // the workflow so replays of other events don't re-run the sweep; the
         // sweep itself is idempotent. Best-effort: never blocks persistence.
-        if event.event_type == WorkflowEventType::WorkflowFailed {
-            match activity_queue
+        if matches!(
+            event.event_type,
+            WorkflowEventType::WorkflowFailed | WorkflowEventType::WorkflowCancelled
+        ) {
+            let swept = match activity_queue
                 .cancel_workflow_pending(event.workflow_id)
                 .await
             {
-                Ok(0) => {}
-                Ok(cancelled) => tracing::info!(
-                    workflow_id = %event.workflow_id,
-                    cancelled = cancelled,
-                    "Cancelled unclaimed queue rows for failed workflow"
-                ),
-                Err(e) => tracing::error!(
-                    workflow_id = %event.workflow_id,
-                    error = %e,
-                    "Failed to cancel queue rows for failed workflow"
-                ),
+                Ok(cancelled) => {
+                    if cancelled > 0 {
+                        tracing::info!(
+                            workflow_id = %event.workflow_id,
+                            cancelled = cancelled,
+                            "Cancelled unclaimed queue rows for ended workflow"
+                        );
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::error!(
+                        workflow_id = %event.workflow_id,
+                        error = %e,
+                        "Failed to cancel queue rows for ended workflow"
+                    );
+                    false
+                }
+            };
+
+            // A cancelled workflow shows what became of each activity: one
+            // that had not started (not scheduled, waiting for a signal, or
+            // queued and now withdrawn) is skipped. One a worker is running
+            // stays pending, so that its completion or failure is recorded
+            // when it reports. Only when this event is what cancelled the
+            // workflow, not a request that arrived after it had ended.
+            if event.event_type == WorkflowEventType::WorkflowCancelled
+                && state.status == WorkflowStatus::Cancelled
+            {
+                let running: std::collections::HashSet<String> = sqlx::query_scalar!(
+                    r#"
+                    SELECT activity_key
+                    FROM activity_queue
+                    WHERE workflow_id = $1 AND status = 'running'::activity_status
+                    "#,
+                    event.workflow_id
+                )
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+
+                for activity_state in state.activities.values_mut() {
+                    let skip = match activity_state.status {
+                        WorkflowActivityStatus::NotScheduled | WorkflowActivityStatus::Waiting => {
+                            true
+                        }
+                        // Queued rows are withdrawn only if the sweep ran: if
+                        // it failed, a worker may still claim one and report
+                        WorkflowActivityStatus::Pending | WorkflowActivityStatus::Running => {
+                            swept && !running.contains(&activity_state.key)
+                        }
+                        _ => false,
+                    };
+                    if skip {
+                        activity_state.status = WorkflowActivityStatus::Skipped;
+                    }
+                }
             }
         }
 
@@ -1787,7 +1907,9 @@ pub async fn process_workflow_event(
         // workflow, so replays of other events don't repeat the delete.
         if matches!(
             event.event_type,
-            WorkflowEventType::WorkflowCompleted | WorkflowEventType::WorkflowFailed
+            WorkflowEventType::WorkflowCompleted
+                | WorkflowEventType::WorkflowFailed
+                | WorkflowEventType::WorkflowCancelled
         ) {
             let discarded = discard_held_signals(&mut tx, event.workflow_id).await?;
             if discarded > 0 {
@@ -2442,10 +2564,7 @@ pub async fn process_workflow_event(
     // 6. Check for workflow completion
     // Only publish completion event if workflow is not already in a terminal state
     // This prevents publishing WorkflowCompleted/WorkflowFailed multiple times
-    let is_terminal_state = matches!(
-        state.status,
-        WorkflowStatus::Completed | WorkflowStatus::Failed
-    );
+    let is_terminal_state = state.status.is_terminal();
 
     if is_workflow_complete(&state) && !is_terminal_state {
         tracing::debug!(
@@ -2503,10 +2622,7 @@ pub async fn process_workflow_event(
     // it reports is still recorded.
     if let Some(reason) = budget_stop
         && !is_workflow_complete(&state)
-        && !matches!(
-            state.status,
-            WorkflowStatus::Completed | WorkflowStatus::Failed
-        )
+        && !state.status.is_terminal()
     {
         tracing::warn!(
             workflow_id = %event.workflow_id,

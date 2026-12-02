@@ -228,9 +228,10 @@ Mistakes in the setting are refused when the workflow is deployed, with a
   is down takes effect once it is back.
 - A workflow-level `settings.timeout`, if the definition sets one, still
   applies while a step waits.
-- If the workflow ends while a step is still waiting (its `settings.timeout`
-  passes, or its budget is reached), the wait is closed. A signal sent
-  afterwards gets `"signaled": false` with the reason `workflow_ended`.
+- If the workflow ends while a step is still waiting (it is cancelled, its
+  `settings.timeout` passes, or its budget is reached), the wait is closed. A
+  signal sent afterwards gets `"signaled": false` with the reason
+  `workflow_ended`.
 
 ### Finding waiting workflows
 
@@ -313,7 +314,7 @@ waiting. When `signaled` and `held` are both `false`, `reason` says why:
 | `not_waiting`      | The step waits for `event_name`, but not right now; a later signal can succeed |
 | `unknown_workflow` | No such workflow                                                               |
 | `unknown_activity` | The workflow has no step `activity_key` that waits for `event_name`            |
-| `workflow_ended`   | The workflow has completed or failed                                           |
+| `workflow_ended`   | The workflow has completed, failed or been cancelled                           |
 | `hold_limit`       | The step already holds 100 signals for `event_name`                            |
 
 One signal ends one wait, with or without `data`. A second signal for the
@@ -537,12 +538,28 @@ loop the step waits again in every round.
 - The step's `ActivityWaiting` event carries `"timeout_seconds": null` and
   `"on_timeout": null`.
 - The workflow stays `running` for as long as the step waits. Nothing but the
-  signal ends the wait itself; the workflow around it can still end, by its
-  own `settings.timeout` or because its budget is reached, and then the wait
-  is closed. There is no request that cancels a workflow, so a wait that
-  should be given up is ended by signaling it: let the signal's `data` say so
-  (for example `{"decision": "withdrawn"}`) and let the step, or a condition
-  on a later step, act on it.
+  signal ends the wait itself; the workflow around it can still end, and then
+  the wait is closed: by its own `settings.timeout`, because its budget is
+  reached, or because it is cancelled.
+
+To give up a wait that nobody will answer, cancel its workflow:
+
+```bash
+curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cancel \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Draft withdrawn by its author"}'
+```
+
+```json
+{"workflow_id":"01a236e2-fa20-7072-856a-800b2d217032","outcome":"requested","message":"Cancellation requested"}
+```
+
+The workflow's status becomes `cancelled`, with
+`Workflow cancelled: Draft withdrawn by its author` as its `error_message`,
+and the waiting step and the steps after it become `skipped`. See
+[Cancel Workflow](api-reference.md#cancel-workflow). If the workflow should
+instead carry on down another path, signal the step and let the signal's
+`data` say so (for example `{"decision": "withdrawn"}`).
 
 ---
 
@@ -633,10 +650,9 @@ the step waits once per round, when the round reaches it.
 
 - **Timeouts are checked periodically**, not at the exact second (see
   [Timeouts](#timeouts)).
-- **A workflow cannot be cancelled.** A wait with no timeout keeps its
-  workflow `running` until it is signaled, or until the workflow's own
-  `settings.timeout` or budget ends it (see
-  [Waits with no timeout](#waits-with-no-timeout)).
+- **A wait with no timeout keeps its workflow `running`** until it is
+  signaled, or until the workflow is cancelled or its own `settings.timeout`
+  or budget ends it (see [Waits with no timeout](#waits-with-no-timeout)).
 - **One step, one event name.** A step waits for a single `event_name`, and
   the REST endpoint signals one step at a time (`activity_key` is required).
 

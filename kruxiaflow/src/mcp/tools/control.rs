@@ -1,8 +1,9 @@
 /// MCP Control Tools
 ///
-/// Three tools for steering running workflows and managed state:
+/// Four tools for steering running workflows and managed state:
 /// - send_workflow_signal: deliver a signal to a waiting workflow or activity
 /// - list_waiting_workflows: find workflows with activities waiting for signals
+/// - cancel_workflow: end a workflow that has not ended, as cancelled
 /// - invalidate_cache: invalidate cached activity results by key or pattern
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, schema_utils::CallToolError};
@@ -101,6 +102,44 @@ fn default_limit() -> Option<i64> {
 }
 
 // ============================================================================
+// Tool: cancel_workflow
+// ============================================================================
+
+#[mcp_tool(
+    name = "cancel_workflow",
+    description = "Cancel a workflow that has not ended.\n\
+        \n\
+        The workflow ends with the status cancelled. Nothing more is scheduled for \
+        it, queued activities that no worker has claimed are withdrawn, and open \
+        signal waits are closed. Activities that are already running are not \
+        interrupted: they finish on their own, and their outputs and cost are \
+        still recorded.\n\
+        \n\
+        Cancellation is asynchronous: it is applied in order with the workflow's \
+        other events, normally within milliseconds. Use get_workflow_status to \
+        confirm the status is cancelled. A workflow that has already completed or \
+        failed cannot be cancelled (isError is set); one that is already cancelled \
+        is reported as such.\n\
+        \n\
+        When to use: To give up a workflow that is waiting for a signal nobody \
+        will send, to stop a run that is no longer wanted, or to stop further \
+        spending. To stop spending automatically at a limit, submit with \
+        budget_limit_usd instead.",
+    read_only_hint = false,
+    destructive_hint = true,
+    idempotent_hint = true
+)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
+pub struct CancelWorkflow {
+    /// UUID of the workflow to cancel
+    pub workflow_id: String,
+
+    /// Why the workflow is cancelled (optional, at most 1000 characters).
+    /// Recorded on the workflow as its error_message
+    pub reason: Option<String>,
+}
+
+// ============================================================================
 // Tool: invalidate_cache
 // ============================================================================
 
@@ -136,12 +175,79 @@ pub struct InvalidateCache {
 
 tool_box!(
     ControlTools,
-    [SendWorkflowSignal, ListWaitingWorkflows, InvalidateCache]
+    [
+        SendWorkflowSignal,
+        ListWaitingWorkflows,
+        CancelWorkflow,
+        InvalidateCache
+    ]
 );
 
 // ============================================================================
 // Async runners
 // ============================================================================
+
+/// Ask for a workflow to be cancelled, through the same service as the REST
+/// cancel endpoint.
+pub async fn run_cancel_workflow(
+    pool: &PgPool,
+    announcer: &kruxiaflow_core::Announcer,
+    params: &CancelWorkflow,
+) -> Result<CallToolResult, CallToolError> {
+    use kruxiaflow_core::workflow::{CancelOutcome, CancelWorkflowError, WorkflowService};
+
+    let workflow_id = parse_uuid(&params.workflow_id)?;
+    let reason = params
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    if reason.is_some_and(|reason| reason.chars().count() > 1000) {
+        return error_response(&serde_json::json!({
+            "error": "reason must be 1000 characters or less",
+            "workflow_id": params.workflow_id,
+        }));
+    }
+
+    let service = WorkflowService::new(pool.clone()).with_announcer(announcer.clone());
+    match service
+        .cancel_workflow(workflow_id, reason, Some("mcp"))
+        .await
+    {
+        Ok(CancelOutcome::Requested) => text_response(&serde_json::json!({
+            "workflow_id": params.workflow_id,
+            "outcome": "requested",
+            "message": "Cancellation requested. The workflow becomes cancelled when the \
+                orchestrator processes the request; activities already running finish on their own.",
+        })),
+        Ok(CancelOutcome::AlreadyCancelled) => text_response(&serde_json::json!({
+            "workflow_id": params.workflow_id,
+            "outcome": "already_cancelled",
+            "message": "Workflow is already cancelled",
+        })),
+        Err(CancelWorkflowError::NotFound(_)) => error_response(&serde_json::json!({
+            "error": format!("Workflow '{}' not found", params.workflow_id),
+            "workflow_id": params.workflow_id,
+        })),
+        Err(CancelWorkflowError::AlreadyEnded { status, .. }) => {
+            error_response(&serde_json::json!({
+                "error": format!(
+                    "Workflow '{}' has already {} and cannot be cancelled",
+                    params.workflow_id, status
+                ),
+                "workflow_id": params.workflow_id,
+                "status": status.to_string(),
+            }))
+        }
+        Err(CancelWorkflowError::DatabaseError(e)) => {
+            tracing::error!("cancel_workflow error: {e:?}");
+            error_response(&serde_json::json!({
+                "error": "Internal error while cancelling the workflow",
+                "workflow_id": params.workflow_id,
+            }))
+        }
+    }
+}
 
 /// Deliver a signal and publish the orchestrator event.
 ///
