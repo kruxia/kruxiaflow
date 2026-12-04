@@ -399,6 +399,11 @@ parameters:
     num_ctx: 16384    # Ollama's default context window is small
 ```
 
+`think` takes `true`, `false`, or a thinking level such as `"low"` or
+`"high"` for models that support levels (the names a model accepts are listed
+by Ollama's `/api/show`). Values are passed through unchanged, so options added
+in later Ollama versions work without a Kruxia Flow change.
+
 `max_tokens`, `temperature`, `top_p` and `stop_sequences` take precedence over
 the same setting in `provider_options` (`num_predict`, `temperature`, `top_p`,
 `stop`). Other providers ignore `provider_options` and log a warning, so a
