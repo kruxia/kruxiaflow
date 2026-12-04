@@ -21,6 +21,19 @@ impl OllamaProvider {
     }
 }
 
+/// Map Ollama's `done` / `done_reason` to a finish reason. `done_reason` is
+/// `"length"` when the reply hit `num_predict`; a response without it (older
+/// Ollama) that is `done` counts as a stop.
+fn ollama_finish_reason(response: &serde_json::Value) -> FinishReason {
+    if !response["done"].as_bool().unwrap_or(false) {
+        return FinishReason::Error;
+    }
+    match response["done_reason"].as_str() {
+        Some("length") => FinishReason::MaxTokens,
+        _ => FinishReason::Stop,
+    }
+}
+
 #[async_trait]
 impl LLMProvider for OllamaProvider {
     fn name(&self) -> &str {
@@ -101,12 +114,7 @@ impl LLMProvider for OllamaProvider {
             cached_tokens: None,
         };
 
-        // Ollama doesn't provide a finish_reason, assume Stop if done
-        let finish_reason = if response_json["done"].as_bool().unwrap_or(false) {
-            FinishReason::Stop
-        } else {
-            FinishReason::Error
-        };
+        let finish_reason = ollama_finish_reason(&response_json);
 
         Ok(PromptResponse {
             content,
@@ -476,5 +484,23 @@ mod tests {
         if let Err(e) = result {
             assert!(e.to_string().contains("Streaming support is post-MVP"));
         }
+    }
+
+    #[test]
+    fn test_finish_reason_from_done_reason() {
+        let reason = |v: serde_json::Value| ollama_finish_reason(&v);
+        assert!(matches!(
+            reason(json!({"done": true, "done_reason": "length"})),
+            FinishReason::MaxTokens
+        ));
+        assert!(matches!(
+            reason(json!({"done": true, "done_reason": "stop"})),
+            FinishReason::Stop
+        ));
+        assert!(matches!(reason(json!({"done": true})), FinishReason::Stop));
+        assert!(matches!(
+            reason(json!({"done": false, "done_reason": "length"})),
+            FinishReason::Error
+        ));
     }
 }
