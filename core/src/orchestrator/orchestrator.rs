@@ -6,9 +6,9 @@ use super::{
     },
     window::InFlightWindow,
     workflow_state::{
-        WorkflowActivityStatus, apply_event_to_state, initialize_workflow_state,
-        load_materialized_state, load_workflow_definition, load_workflow_definition_by_id,
-        payload_decimal, save_materialized_state,
+        WorkflowActivityStatus, WorkflowBudget, apply_event_to_state, initialize_workflow_state,
+        load_materialized_state_and_budget, load_workflow_definition,
+        load_workflow_definition_by_id, payload_decimal, save_materialized_state,
     },
 };
 use crate::cost::{ActivityCostRecord, CostCalculator, CostTracker, UsageEntry};
@@ -18,7 +18,7 @@ use crate::events::{
 };
 use crate::queue::{Activity, ActivityQueue, StaleActivityAction};
 use crate::subscription::{
-    ExpiredSubscription, NewSubscription, SubscriptionService, discard_held_signals,
+    ExpiredSubscription, NewSubscription, SubscriptionService, close_waits, discard_held_signals,
     take_held_signal,
 };
 use crate::workflow::template::{TemplateContext, resolve_template_value};
@@ -753,9 +753,11 @@ fn signal_for(
 /// fails with `TEMPLATE_ERROR` through a new terminal `ActivityFailed`.
 /// Returns true if this event is fully handled (the activity will be retried,
 /// or its template failure is in flight), false if it fails permanently.
+#[allow(clippy::too_many_arguments)]
 async fn handle_activity_failed(
     state: &mut super::workflow_state::WorkflowState,
     definition: &crate::workflow::WorkflowDefinition,
+    workflow_budget: &WorkflowBudget,
     event: &WorkflowEvent,
     event_source: &Arc<dyn EventSource>,
     activity_queue: &Arc<dyn ActivityQueue>,
@@ -837,10 +839,49 @@ async fn handle_activity_failed(
     // events pass the duplicate guard.
     activity_state.status = WorkflowActivityStatus::Pending;
 
-    // Budget gate: a retry that would exceed a budget must not run. Only LLM
-    // activities are budget-gated, and only they need resolved parameters (the
-    // queued row keeps its original parameters — resolution here feeds the
-    // budget estimator, nothing else).
+    // Budget gate: a retry of a budgeted activity must not run once the cost
+    // recorded so far (this failed attempt's included) has reached a budget,
+    // whatever worker runs the activity (#62).
+    if let Some(refusal) = budget_refusal(
+        pool,
+        state.workflow_id,
+        activity_def,
+        definition,
+        workflow_budget,
+    )
+    .await?
+    {
+        // The queue already requeued the row; withdraw that attempt so the
+        // budget is enforced, then fail permanently.
+        let cancelled = activity_queue
+            .cancel_pending(state.workflow_id, activity_key, event.iteration)
+            .await?;
+
+        if cancelled {
+            tracing::warn!(
+                workflow_id = %state.workflow_id,
+                activity_key = %activity_key,
+                reason = %refusal.reason,
+                "Cancelled queued retry: budget reached"
+            );
+            record_budget_abort(pool, state.workflow_id, activity_key, attempt, &refusal).await;
+            return Ok(false); // Don't retry, let it fail permanently
+        }
+
+        // A worker claimed the retry before the cancel landed: the attempt
+        // in flight runs, and the next decision point enforces the budget.
+        tracing::warn!(
+            workflow_id = %state.workflow_id,
+            activity_key = %activity_key,
+            reason = %refusal.reason,
+            "Budget reached but retry already claimed; allowing in-flight attempt"
+        );
+    }
+
+    // LLM activities are also gated on an estimate of the retry's own cost,
+    // and only they need resolved parameters (the queued row keeps its
+    // original parameters — resolution here feeds the budget estimator,
+    // nothing else).
     let activity_name_str = activity_def.activity_name.as_deref().unwrap_or("");
     if activity_name_str == "llm_prompt" || activity_name_str == "embedding" {
         let params_value = serde_json::to_value(
@@ -958,6 +999,69 @@ async fn handle_activity_failed(
     Ok(true) // Retry already requeued by the queue
 }
 
+/// Handle a failed attempt of an activity whose workflow has already ended
+/// (cancelled, or failed from outside the activity flow).
+///
+/// The queue decides retries before the orchestrator sees the failure, and it
+/// does not know the workflow has ended: a retryable failure has already been
+/// requeued. That retry is withdrawn here, and the failure is then terminal.
+/// If a worker has claimed the retry before it could be withdrawn, that
+/// attempt is in flight like any other running activity: it is left to
+/// finish, and the activity stays pending so its report is recorded.
+///
+/// Returns true if the event is fully handled (an attempt is in flight),
+/// false if the activity fails permanently.
+async fn retry_in_ended_workflow(
+    state: &mut super::workflow_state::WorkflowState,
+    event: &WorkflowEvent,
+    activity_queue: &Arc<dyn ActivityQueue>,
+) -> Result<bool> {
+    let will_retry = event
+        .payload
+        .get("will_retry")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !will_retry {
+        return Ok(false);
+    }
+    let activity_key = event
+        .activity_key
+        .as_ref()
+        .ok_or_else(|| super::OrchestratorError::MissingActivityKey)?;
+
+    let withdrawn = activity_queue
+        .cancel_pending(state.workflow_id, activity_key, event.iteration)
+        .await?;
+    if withdrawn {
+        tracing::info!(
+            workflow_id = %state.workflow_id,
+            activity_key = %activity_key,
+            status = %state.status,
+            "Withdrew the retry of an activity whose workflow has ended"
+        );
+        return Ok(false);
+    }
+
+    tracing::warn!(
+        workflow_id = %state.workflow_id,
+        activity_key = %activity_key,
+        status = %state.status,
+        "Workflow has ended but the retry was already claimed; allowing in-flight attempt"
+    );
+    if let Some(activity_state) = state.activities.get_mut(activity_key) {
+        let error_message = event
+            .payload
+            .get("error_message")
+            .or_else(|| event.payload.get("error"))
+            .and_then(|e| e.as_str())
+            .unwrap_or("Unknown error");
+        activity_state.set_error(error_message.to_string());
+        activity_state.increment_attempt();
+        activity_state.status = WorkflowActivityStatus::Pending;
+    }
+    Ok(true)
+}
+
 /// Process a workflow event and advance workflow execution.
 ///
 /// # Methodology
@@ -1065,7 +1169,17 @@ async fn handle_activity_failed(
 /// ### Phase 9: Activity Scheduling
 /// **Purpose**: Enqueue ready activities for worker execution
 ///
-/// #### 9a. Template Resolution
+/// #### 9a. Budget Gate (Budgeted Activities)
+/// For each ready activity that is budgeted (#62): a built-in LLM activity,
+/// one run by a worker other than `std`, or one whose definition has
+/// `settings.budget`
+/// 1. Compare cost already recorded with the limits: the workflow's cost with
+///    the workflow's limit, the activity's own cost with its own limit
+/// 2. If a limit is reached and the action is `abort`:
+///    - Mark activity as Failed with "Budget exceeded before execution"
+///    - Skip scheduling (don't send to queue); see `budget_refusal`
+///
+/// #### 9b. Template Resolution
 /// For each ready activity:
 /// 1. Build template context:
 ///    - Workflow inputs (`INPUT.*`)
@@ -1078,9 +1192,9 @@ async fn handle_activity_failed(
 /// 3. A template error fails that activity (terminal `ActivityFailed`,
 ///    `TEMPLATE_ERROR`), not the event; see `fail_unresolvable_activity`
 ///
-/// #### 9b. Budget Enrichment (LLM Activities Only)
+/// #### 9c. Budget Enrichment (LLM Activities Only)
 /// For `llm_prompt` and `embedding` activities:
-/// 1. Check accumulated cost vs budget limit
+/// 1. Check accumulated cost plus an estimate of the call vs budget limit
 /// 2. If budget exceeded:
 ///    - Mark activity as Failed with "Budget exceeded" error
 ///    - Skip scheduling (don't send to queue)
@@ -1088,7 +1202,7 @@ async fn handle_activity_failed(
 ///    - Enrich parameters with budget info
 ///    - Continue scheduling
 ///
-/// #### 9c. Queue Scheduling
+/// #### 9d. Queue Scheduling
 /// 1. Construct `Activity` objects with resolved parameters
 /// 2. Include iteration number for loop activities
 /// 3. Send to activity queue for worker consumption
@@ -1096,7 +1210,7 @@ async fn handle_activity_failed(
 ///    processed)
 /// 5. Initialize `iteration_outputs` map for first-time `iteration_scoped` activities
 ///
-/// #### 9d. Event Publishing
+/// #### 9e. Event Publishing
 /// For each scheduled activity:
 /// 1. Publish `ActivityScheduled` event (observability)
 /// 2. Include iteration number for loop activities (prevents unique constraint violations)
@@ -1206,6 +1320,8 @@ async fn handle_activity_failed(
 /// **Budget Exceeded**:
 /// - Activity marked as Failed
 /// - Workflow can continue if other paths exist
+/// - Only budgeted activities are refused; the `std` worker's free
+///   activities, and steps that do not depend on a refused one, still run
 ///
 /// **Cost Recording Failures**:
 /// - Logged but don't fail workflow (non-critical)
@@ -1314,7 +1430,7 @@ pub async fn process_workflow_event(
     //    Special case: WorkflowCreated needs to initialize state first
     let state_start = std::time::Instant::now();
     let state_span = profile_span!("load_workflow_state");
-    let mut state = {
+    let (mut state, mut workflow_budget) = {
         let _enter = state_span.enter();
         if event.event_type == WorkflowEventType::WorkflowCreated {
             // Replay guard: WorkflowCreated initializes state, and re-running
@@ -1323,7 +1439,12 @@ pub async fn process_workflow_event(
             // orchestrators sharing a consumer). If state is already initialized, this event was
             // fully processed — its queue inserts autocommit before the
             // state save, so nothing is lost by skipping.
-            if let Ok(existing) = load_materialized_state(&mut tx, event.workflow_id).await
+            // The row, when it exists (it does outside tests), also carries
+            // the workflow's budget.
+            let existing = load_materialized_state_and_budget(&mut tx, event.workflow_id)
+                .await
+                .ok();
+            if let Some((existing, _)) = &existing
                 && !existing.activities.is_empty()
             {
                 tracing::debug!(
@@ -1333,6 +1454,7 @@ pub async fn process_workflow_event(
                 tx.commit().await?;
                 return Ok(());
             }
+            let workflow_budget = existing.map(|(_, budget)| budget).unwrap_or_default();
 
             // Initialize new workflow state
             let initial_state_data = event.payload.get("state_data").cloned();
@@ -1346,7 +1468,7 @@ pub async fn process_workflow_event(
 
             let input = event.payload.get("input").cloned();
 
-            initialize_workflow_state(
+            let state = initialize_workflow_state(
                 &mut tx,
                 event.workflow_id,
                 &definition,
@@ -1354,12 +1476,14 @@ pub async fn process_workflow_event(
                 workflow_definition_id,
                 input,
             )
-            .await?
+            .await?;
+            (state, workflow_budget)
         } else {
             // Load existing materialized state
-            load_materialized_state(&mut tx, event.workflow_id).await?
+            load_materialized_state_and_budget(&mut tx, event.workflow_id).await?
         }
     };
+
     tracing::trace!(
         "Workflow state loaded in {:?} for workflow {}",
         state_start.elapsed(),
@@ -1411,7 +1535,15 @@ pub async fn process_workflow_event(
             .iter()
             .find(|a| &a.key == activity_key)
         {
-            match record_reported_activity_cost(&mut tx, event, &state, activity_def, config).await
+            match record_reported_activity_cost(
+                &mut tx,
+                event,
+                &state,
+                activity_def,
+                &workflow_budget,
+                config,
+            )
+            .await
             {
                 Ok(totals) => {
                     // apply_event_to_state accumulates nothing for failures (and
@@ -1422,6 +1554,7 @@ pub async fn process_workflow_event(
                     {
                         activity_state.add_cost(total);
                     }
+                    workflow_budget.recorded_cost += totals.recorded();
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1436,16 +1569,25 @@ pub async fn process_workflow_event(
         }
 
         let retry_start = std::time::Instant::now();
-        let retry_handled = handle_activity_failed(
-            &mut state,
-            &definition,
-            event,
-            event_source,
-            activity_queue,
-            &config.pool,
-            &config.secrets,
-        )
-        .await?;
+        let retry_handled = if state.status.is_terminal() {
+            // The workflow has ended (cancelled, or failed from outside)
+            // while this attempt was running. The queue has already requeued
+            // a retry if the failure allowed one; nothing more runs for an
+            // ended workflow, so the retry is withdrawn.
+            retry_in_ended_workflow(&mut state, event, activity_queue).await?
+        } else {
+            handle_activity_failed(
+                &mut state,
+                &definition,
+                &workflow_budget,
+                event,
+                event_source,
+                activity_queue,
+                &config.pool,
+                &config.secrets,
+            )
+            .await?
+        };
 
         if retry_handled {
             // Retry scheduled, or a template failure in flight - save state
@@ -1620,7 +1762,15 @@ pub async fn process_workflow_event(
                 .iter()
                 .find(|a| &a.key == activity_key)
         {
-            match record_reported_activity_cost(&mut tx, event, &state, activity_def, config).await
+            match record_reported_activity_cost(
+                &mut tx,
+                event,
+                &state,
+                activity_def,
+                &workflow_budget,
+                config,
+            )
+            .await
             {
                 Ok(totals) => {
                     // apply_event_to_state already accumulated the explicit
@@ -1631,6 +1781,7 @@ pub async fn process_workflow_event(
                     {
                         activity_state.add_cost(totals.computed);
                     }
+                    workflow_budget.recorded_cost += totals.recorded();
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1652,13 +1803,10 @@ pub async fn process_workflow_event(
     }
 
     // 3.6. Early exit for terminal workflow states
-    // If workflow is already Completed or Failed, skip all scheduling logic
+    // If workflow is already Completed, Failed or Cancelled, skip all scheduling logic
     // This prevents errors in scheduling from blocking workflow state persistence
     // and avoids scheduling activities for workflows that should not run anymore
-    let is_terminal = matches!(
-        state.status,
-        WorkflowStatus::Completed | WorkflowStatus::Failed
-    );
+    let is_terminal = state.status.is_terminal();
 
     if is_terminal {
         tracing::info!(
@@ -1669,27 +1817,79 @@ pub async fn process_workflow_event(
         );
 
         // A workflow failed from outside the activity flow (e.g. the workflow
-        // timeout with nothing claimed) may still have unclaimed queue rows;
-        // cancel them so a worker that comes back later doesn't execute (and
-        // spend) work for a dead workflow. Gated on the WorkflowFailed event
-        // itself so replays of other events don't re-run the sweep; the
+        // timeout with nothing claimed), or cancelled, may still have
+        // unclaimed queue rows; cancel them so a worker that comes back later
+        // doesn't execute (and spend) work for a dead workflow. Rows a worker
+        // has claimed are left: a running activity finishes on its own, and
+        // what it reports is still recorded. Gated on the event that ends
+        // the workflow so replays of other events don't re-run the sweep; the
         // sweep itself is idempotent. Best-effort: never blocks persistence.
-        if event.event_type == WorkflowEventType::WorkflowFailed {
-            match activity_queue
+        if matches!(
+            event.event_type,
+            WorkflowEventType::WorkflowFailed | WorkflowEventType::WorkflowCancelled
+        ) {
+            let swept = match activity_queue
                 .cancel_workflow_pending(event.workflow_id)
                 .await
             {
-                Ok(0) => {}
-                Ok(cancelled) => tracing::info!(
-                    workflow_id = %event.workflow_id,
-                    cancelled = cancelled,
-                    "Cancelled unclaimed queue rows for failed workflow"
-                ),
-                Err(e) => tracing::error!(
-                    workflow_id = %event.workflow_id,
-                    error = %e,
-                    "Failed to cancel queue rows for failed workflow"
-                ),
+                Ok(cancelled) => {
+                    if cancelled > 0 {
+                        tracing::info!(
+                            workflow_id = %event.workflow_id,
+                            cancelled = cancelled,
+                            "Cancelled unclaimed queue rows for ended workflow"
+                        );
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::error!(
+                        workflow_id = %event.workflow_id,
+                        error = %e,
+                        "Failed to cancel queue rows for ended workflow"
+                    );
+                    false
+                }
+            };
+
+            // A cancelled workflow shows what became of each activity: one
+            // that had not started (not scheduled, waiting for a signal, or
+            // queued and now withdrawn) is skipped. One a worker is running
+            // stays pending, so that its completion or failure is recorded
+            // when it reports. Only when this event is what cancelled the
+            // workflow, not a request that arrived after it had ended.
+            if event.event_type == WorkflowEventType::WorkflowCancelled
+                && state.status == WorkflowStatus::Cancelled
+            {
+                let running: std::collections::HashSet<String> = sqlx::query_scalar!(
+                    r#"
+                    SELECT activity_key
+                    FROM activity_queue
+                    WHERE workflow_id = $1 AND status = 'running'::activity_status
+                    "#,
+                    event.workflow_id
+                )
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+
+                for activity_state in state.activities.values_mut() {
+                    let skip = match activity_state.status {
+                        WorkflowActivityStatus::NotScheduled | WorkflowActivityStatus::Waiting => {
+                            true
+                        }
+                        // Queued rows are withdrawn only if the sweep ran: if
+                        // it failed, a worker may still claim one and report
+                        WorkflowActivityStatus::Pending | WorkflowActivityStatus::Running => {
+                            swept && !running.contains(&activity_state.key)
+                        }
+                        _ => false,
+                    };
+                    if skip {
+                        activity_state.status = WorkflowActivityStatus::Skipped;
+                    }
+                }
             }
         }
 
@@ -1698,7 +1898,9 @@ pub async fn process_workflow_event(
         // workflow, so replays of other events don't repeat the delete.
         if matches!(
             event.event_type,
-            WorkflowEventType::WorkflowCompleted | WorkflowEventType::WorkflowFailed
+            WorkflowEventType::WorkflowCompleted
+                | WorkflowEventType::WorkflowFailed
+                | WorkflowEventType::WorkflowCancelled
         ) {
             let discarded = discard_held_signals(&mut tx, event.workflow_id).await?;
             if discarded > 0 {
@@ -1706,6 +1908,17 @@ pub async fn process_workflow_event(
                     workflow_id = %event.workflow_id,
                     discarded = discarded,
                     "Discarded held signals for ended workflow"
+                );
+            }
+
+            // So can a wait still open: nothing runs when its signal arrives.
+            // One with no timeout would otherwise stay open for good (#70).
+            let closed = close_waits(&mut tx, event.workflow_id).await?;
+            if closed > 0 {
+                tracing::info!(
+                    workflow_id = %event.workflow_id,
+                    closed = closed,
+                    "Closed open signal waits for ended workflow"
                 );
             }
         }
@@ -1841,6 +2054,51 @@ pub async fn process_workflow_event(
                         None
                     };
 
+                    // Budget gate, for a budgeted activity (an LLM built-in,
+                    // one on a worker other than `std`, or one that declares a
+                    // budget; #62): it is not scheduled once the cost recorded so
+                    // far has reached a budget whose action is `abort`. It
+                    // fails without running, as an LLM activity refused on its
+                    // estimate does below, and its dependents are skipped the
+                    // usual way; activities that do not depend on it, and
+                    // activities that are not budgeted, are not affected.
+                    // Before anything else: a refused activity takes no held
+                    // signal and opens no wait, and one whose wait has just
+                    // ended is checked here as it runs.
+                    if let Some(refusal) = budget_refusal(
+                        &config.pool,
+                        event.workflow_id,
+                        a,
+                        &definition,
+                        &workflow_budget,
+                    )
+                    .await?
+                    {
+                        tracing::warn!(
+                            workflow_id = %event.workflow_id,
+                            activity_key = %a.key,
+                            reason = %refusal.reason,
+                            "Activity not scheduled: budget reached"
+                        );
+                        let attempt = state.activities.get(&a.key).map(|s| s.attempt).unwrap_or(1);
+                        record_budget_abort(
+                            &config.pool,
+                            event.workflow_id,
+                            &a.key,
+                            attempt,
+                            &refusal,
+                        )
+                        .await;
+                        if let Some(activity_state) = state.activities.get_mut(&a.key) {
+                            activity_state.status = WorkflowActivityStatus::Failed;
+                            activity_state.set_error(format!(
+                                "Budget exceeded before execution: {}",
+                                refusal.reason
+                            ));
+                        }
+                        continue;
+                    }
+
                     // A wait that holds early signals (`hold_early`, #42) first
                     // takes the oldest signal held for it: the activity then runs
                     // with that signal's data, without waiting. Taken on this
@@ -1928,7 +2186,7 @@ pub async fn process_workflow_event(
                                     workflow_id = %event.workflow_id,
                                     activity_key = %a.key,
                                     event_name = %wait_settings.event_name,
-                                    timeout_seconds = wait_settings.timeout_seconds,
+                                    timeout_seconds = ?wait_settings.timeout_seconds,
                                     subscription_id = %sub_id,
                                     "Activity now waiting for signal"
                                 );
@@ -1944,10 +2202,13 @@ pub async fn process_workflow_event(
                                     workflow_id: event.workflow_id,
                                     event_type: WorkflowEventType::ActivityWaiting,
                                     activity_key: Some(a.key.clone()),
+                                    // A wait with no timeout: both null
                                     payload: json!({
                                         "event_name": wait_settings.event_name,
                                         "timeout_seconds": wait_settings.timeout_seconds,
-                                        "on_timeout": format!("{:?}", wait_settings.on_timeout),
+                                        "on_timeout": wait_settings
+                                            .timeout_seconds
+                                            .map(|_| format!("{:?}", wait_settings.on_timeout)),
                                     }),
                                     iteration,
                                 };
@@ -2298,10 +2559,7 @@ pub async fn process_workflow_event(
     // 6. Check for workflow completion
     // Only publish completion event if workflow is not already in a terminal state
     // This prevents publishing WorkflowCompleted/WorkflowFailed multiple times
-    let is_terminal_state = matches!(
-        state.status,
-        WorkflowStatus::Completed | WorkflowStatus::Failed
-    );
+    let is_terminal_state = state.status.is_terminal();
 
     if is_workflow_complete(&state) && !is_terminal_state {
         tracing::debug!(
@@ -2385,6 +2643,199 @@ pub async fn process_workflow_event(
     Ok(())
 }
 
+/// The worker that runs the engine's own activities. Apart from the LLM
+/// activities, nothing it runs costs anything.
+const STD_WORKER: &str = "std";
+
+/// Whether a budget can stop an activity from running. An activity is
+/// *budgeted* when it may spend:
+///
+/// - it is a built-in LLM activity (`llm_prompt`, `embedding`);
+/// - it is run by a worker other than `std`. Such a worker can report a cost
+///   for anything it runs, and the engine cannot tell in advance whether it
+///   will, so a workflow's budget alone is enough to stop it (#62);
+/// - or its definition declares a budget (`settings.budget`, with or without
+///   a limit of its own), which is how a `std` activity is made budgeted.
+///
+/// The `std` worker's other activities cost nothing, so they are not
+/// budgeted and are never refused for budget, whatever has been spent: a
+/// spent budget stops the activities that could spend more, and the steps
+/// that depend on them, not the rest of the workflow. An activity on another
+/// worker that spends nothing is exempted with `budget: {action: continue}`
+/// (see [`effective_budget_action`]).
+fn is_budgeted(activity_def: &crate::workflow::ActivityDefinition) -> bool {
+    matches!(
+        activity_def.activity_name.as_deref(),
+        Some("llm_prompt") | Some("embedding")
+    ) || activity_def.worker != STD_WORKER
+        || activity_def
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.budget.is_some())
+}
+
+/// What a spent budget does to a budgeted activity: the action its own
+/// `settings.budget` states, otherwise the workflow's, otherwise the default
+/// (`abort`), which is also what a limit given only at submission gets. A
+/// budget with a limit always states one (`abort` by default); one without a
+/// limit follows the workflow unless it says otherwise.
+fn effective_budget_action(
+    activity_def: &crate::workflow::ActivityDefinition,
+    workflow_def: &crate::workflow::WorkflowDefinition,
+) -> BudgetAction {
+    let workflow_action = workflow_def
+        .settings
+        .as_ref()
+        .and_then(|s| s.budget.as_ref())
+        .and_then(|b| b.action.clone())
+        .unwrap_or_default();
+    match activity_def
+        .settings
+        .as_ref()
+        .and_then(|s| s.budget.as_ref())
+    {
+        Some(budget) => budget.action_or(workflow_action),
+        None => workflow_action,
+    }
+}
+
+/// Why an activity may not be scheduled: the cost already recorded has
+/// reached a budget whose action is `abort`.
+#[derive(Debug)]
+struct BudgetRefusal {
+    /// For the activity's error and the logs
+    reason: String,
+    activity_limit: Option<Decimal>,
+    workflow_limit: Option<Decimal>,
+}
+
+/// The budget gate a budgeted activity passes before it is scheduled, and
+/// before a retry of it runs (#62). An activity that is not budgeted (see
+/// [`is_budgeted`]) is never refused here.
+///
+/// It compares cost already recorded with the limits: the workflow's cost with
+/// the workflow's limit, and the activity's own cost (all attempts and loop
+/// rounds) with its `settings.budget.limit`, if it has one. A limit is reached
+/// when the cost equals or passes it. It needs no estimate of what the
+/// activity will spend, so it holds for an activity run by any worker;
+/// `llm_prompt` and `embedding` are checked on an estimate as well, in
+/// [`enrich_llm_activity_params_w_budget`].
+///
+/// The workflow's figures come with its state (`workflow_budget`), so this
+/// costs no query unless the activity has a limit of its own.
+async fn budget_refusal(
+    pool: &sqlx::PgPool,
+    workflow_id: uuid::Uuid,
+    activity_def: &crate::workflow::ActivityDefinition,
+    workflow_def: &crate::workflow::WorkflowDefinition,
+    workflow_budget: &WorkflowBudget,
+) -> Result<Option<BudgetRefusal>> {
+    let activity_limit = activity_def
+        .settings
+        .as_ref()
+        .and_then(|s| s.budget.as_ref())
+        .and_then(|b| b.limit);
+
+    if !is_budgeted(activity_def) {
+        return Ok(None);
+    }
+    if activity_limit.is_none() && workflow_budget.limit.is_none() {
+        return Ok(None);
+    }
+    if effective_budget_action(activity_def, workflow_def) != BudgetAction::Abort {
+        return Ok(None);
+    }
+
+    if let Some(limit) = workflow_budget.reached() {
+        return Ok(Some(BudgetRefusal {
+            reason: format!(
+                "workflow cost {} has reached the workflow budget of {}",
+                usd(workflow_budget.recorded_cost),
+                usd(limit)
+            ),
+            activity_limit,
+            workflow_limit: workflow_budget.limit,
+        }));
+    }
+
+    if let Some(limit) = activity_limit {
+        let activity_cost = sqlx::query_scalar!(
+            "SELECT get_activity_cost($1, $2)",
+            workflow_id,
+            activity_def.key
+        )
+        .fetch_one(pool)
+        .await?
+        .unwrap_or(Decimal::ZERO);
+
+        if activity_cost >= limit {
+            return Ok(Some(BudgetRefusal {
+                reason: format!(
+                    "activity cost {} has reached the activity budget of {}",
+                    usd(activity_cost),
+                    usd(limit)
+                ),
+                activity_limit,
+                workflow_limit: workflow_budget.limit,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Record a budget refusal as a zero-cost line item, so the abort shows in
+/// the cost endpoints and analytics and not only in logs. Recording it never
+/// fails orchestration.
+async fn record_budget_abort(
+    pool: &sqlx::PgPool,
+    workflow_id: uuid::Uuid,
+    activity_key: &str,
+    attempt: u32,
+    refusal: &BudgetRefusal,
+) {
+    let result = CostTracker::new(pool.clone())
+        .record_cost(ActivityCostRecord {
+            workflow_id,
+            activity_key: activity_key.to_string(),
+            attempt,
+            cost_usd: Decimal::ZERO,
+            estimated_cost_usd: None,
+            prompt_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            cached_tokens: None,
+            provider: None,
+            model: None,
+            activity_budget_limit_usd: refusal.activity_limit,
+            workflow_budget_limit_usd: refusal.workflow_limit,
+            budget_exceeded: true,
+            budget_action: Some("abort".to_string()),
+            budget_event: Some("abort".to_string()),
+        })
+        .await;
+
+    if let Err(e) = result {
+        tracing::error!(
+            workflow_id = %workflow_id,
+            activity_key = %activity_key,
+            "Failed to record budget abort event: {}",
+            e
+        );
+    }
+}
+
+/// An amount in dollars for a message: at least two decimal places, and as
+/// many more as the amount has (`$1.00`, `$0.0015`).
+fn usd(amount: Decimal) -> String {
+    let amount = amount.normalize();
+    if amount.scale() < 2 {
+        format!("${amount:.2}")
+    } else {
+        format!("${amount}")
+    }
+}
+
 /// Enrich LLM activity parameters with budget information before scheduling
 /// Returns enriched parameters and whether to proceed with scheduling
 #[allow(clippy::too_many_arguments)]
@@ -2449,7 +2900,7 @@ async fn enrich_llm_activity_params_w_budget(
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| b.limit);
+        .and_then(|b| b.limit);
 
     // Workflow-level budget limit, persisted at submission from the
     // definition's settings.budget.limit
@@ -2495,22 +2946,10 @@ async fn enrich_llm_activity_params_w_budget(
     let cumulative_cost = budget_status.activity_cost;
 
     // Pre-execution abort check (only if budget enforcement action is Abort).
-    // The activity's own budget action wins; otherwise fall back to the
-    // workflow-level budget action so a workflow-only budget still enforces.
-    let budget_action = activity_def
-        .settings
-        .as_ref()
-        .and_then(|s| s.budget.as_ref())
-        .map(|b| b.action.clone())
-        .or_else(|| {
-            workflow_def
-                .settings
-                .as_ref()
-                .and_then(|s| s.budget.as_ref())
-                .map(|b| b.action.clone())
-        });
-
-    if budget_action == Some(BudgetAction::Abort) {
+    // The activity's own budget action wins; otherwise the workflow-level
+    // budget action, so a workflow-only budget still enforces; otherwise the
+    // default, so a limit given only at submission does too.
+    if effective_budget_action(activity_def, workflow_def) == BudgetAction::Abort {
         // Check if we should abort before scheduling
         // Find the cheapest model in the chain
         let mut cheapest_estimate = None;
@@ -2626,14 +3065,15 @@ async fn enrich_llm_activity_params_w_budget(
 }
 
 /// Record built-in LLM activity cost after completion (usage reported inside
-/// `outputs.result.usage`). Returns whether a cost row was recorded.
+/// `outputs.result.usage`). Returns the cost recorded, or `None` if the
+/// completion carried no usage and no row was written.
 async fn record_llm_activity_cost(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     event: &WorkflowEvent,
     state: &super::workflow_state::WorkflowState,
     activity_def: &crate::workflow::ActivityDefinition,
+    spend: &mut BudgetedSpend,
     config: &OrchestratorConfig,
-) -> Result<bool> {
+) -> Result<Option<Decimal>> {
     let activity_key = event
         .activity_key
         .as_ref()
@@ -2651,7 +3091,7 @@ async fn record_llm_activity_cost(
             "No usage information found for LLM activity {}",
             activity_key
         );
-        return Ok(false);
+        return Ok(None);
     }
 
     let usage = usage.unwrap();
@@ -2713,27 +3153,13 @@ async fn record_llm_activity_cost(
         .map(|a| a.attempt)
         .unwrap_or(1);
 
-    // Get budget limits from activity settings and workflow
-    let activity_limit = activity_def
-        .settings
-        .as_ref()
-        .and_then(|s| s.budget.as_ref())
-        .map(|b| b.limit);
-
-    // Get workflow budget limit from database
-    let workflow_limit = sqlx::query_scalar!(
-        "SELECT budget_limit_usd FROM workflows WHERE id = $1",
-        event.workflow_id
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-
     // Get budget action from activity settings
     let budget_action = activity_def
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| match b.action {
+        .and_then(|b| b.action.as_ref())
+        .map(|action| match action {
             BudgetAction::Abort => "abort",
             BudgetAction::Continue => "continue",
         });
@@ -2762,9 +3188,9 @@ async fn record_llm_activity_cost(
         cached_tokens,
         provider: Some(provider.to_string()),
         model: Some(model.to_string()),
-        activity_budget_limit_usd: activity_limit,
-        workflow_budget_limit_usd: workflow_limit,
-        budget_exceeded: false, // Always false for completed activities
+        activity_budget_limit_usd: spend.activity_limit,
+        workflow_budget_limit_usd: spend.workflow_limit,
+        budget_exceeded: spend.add(cost),
         budget_action: budget_action.map(String::from),
         budget_event: budget_downgraded.then(|| "downgrade".to_string()),
     };
@@ -2783,7 +3209,7 @@ async fn record_llm_activity_cost(
         "Recorded LLM activity cost"
     );
 
-    Ok(true)
+    Ok(Some(cost))
 }
 
 /// Cost totals recorded from a worker-reported completion/failure payload,
@@ -2796,11 +3222,76 @@ struct ReportedCostTotals {
     explicit: Decimal,
     /// Costs computed server-side from the `llm_models` catalog
     computed: Decimal,
+    /// Cost of a built-in `llm_prompt`/`embedding` completion, computed from
+    /// the usage in its output. Recorded, but not part of [`Self::total`]:
+    /// the activity's accumulated cost in workflow state has never counted it.
+    builtin: Decimal,
 }
 
 impl ReportedCostTotals {
     fn total(&self) -> Decimal {
         self.explicit + self.computed
+    }
+
+    /// Everything this event added to the workflow's recorded cost
+    fn recorded(&self) -> Decimal {
+        self.explicit + self.computed + self.builtin
+    }
+}
+
+/// Running cost against the budgets while one event's cost rows are written,
+/// so each row can say whether a budget had been reached once it was added
+/// (`activity_costs.budget_exceeded`).
+struct BudgetedSpend {
+    activity_limit: Option<Decimal>,
+    workflow_limit: Option<Decimal>,
+    activity_cost: Decimal,
+    workflow_cost: Decimal,
+}
+
+impl BudgetedSpend {
+    /// Start from the cost recorded before this event. The activity's own
+    /// cost is read only if it has a budget of its own.
+    async fn before_event(
+        conn: &mut sqlx::PgConnection,
+        workflow_id: uuid::Uuid,
+        activity_def: &crate::workflow::ActivityDefinition,
+        workflow_budget: &WorkflowBudget,
+    ) -> Result<Self> {
+        let activity_limit = activity_def
+            .settings
+            .as_ref()
+            .and_then(|s| s.budget.as_ref())
+            .and_then(|b| b.limit);
+        let activity_cost = if activity_limit.is_some() {
+            sqlx::query_scalar!(
+                "SELECT get_activity_cost($1, $2)",
+                workflow_id,
+                activity_def.key
+            )
+            .fetch_one(&mut *conn)
+            .await?
+            .unwrap_or(Decimal::ZERO)
+        } else {
+            Decimal::ZERO
+        };
+        Ok(Self {
+            activity_limit,
+            workflow_limit: workflow_budget.limit,
+            activity_cost,
+            workflow_cost: workflow_budget.recorded_cost,
+        })
+    }
+
+    /// Add one row's cost. Returns whether a budget is reached with it.
+    fn add(&mut self, cost: Decimal) -> bool {
+        self.activity_cost += cost;
+        self.workflow_cost += cost;
+        self.activity_limit
+            .is_some_and(|limit| self.activity_cost >= limit)
+            || self
+                .workflow_limit
+                .is_some_and(|limit| self.workflow_cost >= limit)
     }
 }
 
@@ -2819,12 +3310,15 @@ impl ReportedCostTotals {
 ///   against budgets and cost history.
 ///
 /// Rows are written before the orchestrator schedules dependents, so the next
-/// budget check sees the spend.
+/// budget check sees the spend. Each row's `budget_exceeded` says whether a
+/// budget (the activity's own, or the workflow's as `workflow_budget` has it
+/// before this event) was reached once the row's cost was added (#62).
 async fn record_reported_activity_cost(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     event: &WorkflowEvent,
     state: &super::workflow_state::WorkflowState,
     activity_def: &crate::workflow::ActivityDefinition,
+    workflow_budget: &WorkflowBudget,
     config: &OrchestratorConfig,
 ) -> Result<ReportedCostTotals> {
     let mut totals = ReportedCostTotals::default();
@@ -2858,16 +3352,27 @@ async fn record_reported_activity_cost(
         .and_then(payload_decimal)
         .filter(|c| *c > Decimal::ZERO);
 
-    if entries.is_empty() {
+    let builtin_llm = entries.is_empty()
+        && event.event_type == WorkflowEventType::ActivityCompleted
+        && matches!(
+            activity_def.activity_name.as_deref(),
+            Some("llm_prompt") | Some("embedding")
+        );
+    if entries.is_empty() && lump.is_none() && !builtin_llm {
+        return Ok(totals);
+    }
+
+    // Budget snapshot columns, and the running cost each row is checked against
+    let mut spend =
+        BudgetedSpend::before_event(tx, event.workflow_id, activity_def, workflow_budget).await?;
+
+    if builtin_llm {
         // Built-in LLM activities report usage inside outputs.result.usage —
         // keep the existing server-computed path for them.
-        if event.event_type == WorkflowEventType::ActivityCompleted
-            && matches!(
-                activity_def.activity_name.as_deref(),
-                Some("llm_prompt") | Some("embedding")
-            )
-            && record_llm_activity_cost(tx, event, state, activity_def, config).await?
+        if let Some(cost) =
+            record_llm_activity_cost(event, state, activity_def, &mut spend, config).await?
         {
+            totals.builtin = cost;
             return Ok(totals);
         }
 
@@ -2882,23 +3387,12 @@ async fn record_reported_activity_cost(
         .map(|a| a.attempt)
         .unwrap_or(1);
 
-    // Budget snapshot columns (same values built-in rows carry)
-    let activity_limit = activity_def
-        .settings
-        .as_ref()
-        .and_then(|s| s.budget.as_ref())
-        .map(|b| b.limit);
-    let workflow_limit = sqlx::query_scalar!(
-        "SELECT budget_limit_usd FROM workflows WHERE id = $1",
-        event.workflow_id
-    )
-    .fetch_one(&mut **tx)
-    .await?;
     let budget_action = activity_def
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| match b.action {
+        .and_then(|b| b.action.as_ref())
+        .map(|action| match action {
             BudgetAction::Abort => "abort".to_string(),
             BudgetAction::Continue => "continue".to_string(),
         });
@@ -2970,9 +3464,9 @@ async fn record_reported_activity_cost(
                 cached_tokens: Some(entry.cache_read_tokens),
                 provider: Some(entry.provider.clone()),
                 model: Some(entry.model.clone()),
-                activity_budget_limit_usd: activity_limit,
-                workflow_budget_limit_usd: workflow_limit,
-                budget_exceeded: false,
+                activity_budget_limit_usd: spend.activity_limit,
+                workflow_budget_limit_usd: spend.workflow_limit,
+                budget_exceeded: spend.add(cost),
                 budget_action: budget_action.clone(),
                 budget_event: None,
             })
@@ -2996,9 +3490,9 @@ async fn record_reported_activity_cost(
                 cached_tokens: None,
                 provider: None,
                 model: None,
-                activity_budget_limit_usd: activity_limit,
-                workflow_budget_limit_usd: workflow_limit,
-                budget_exceeded: false,
+                activity_budget_limit_usd: spend.activity_limit,
+                workflow_budget_limit_usd: spend.workflow_limit,
+                budget_exceeded: spend.add(lump_cost),
                 budget_action: budget_action.clone(),
                 budget_event: None,
             })
@@ -4518,7 +5012,7 @@ mod tests {
                     activity_key: key,
                     event_name: "go".to_string(),
                     on_timeout: OnTimeout::Continue,
-                    timeout_seconds: 3600,
+                    timeout_seconds: Some(3600),
                     iteration: event.iteration.map(|r| r + 1),
                 })
                 .await
@@ -4567,7 +5061,7 @@ mod tests {
             activity_key: "poll".to_string(),
             event_name: "go".to_string(),
             on_timeout: OnTimeout::Continue,
-            timeout_seconds: 0,
+            timeout_seconds: Some(0),
             iteration: Some(0),
         })
         .await
