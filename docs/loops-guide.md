@@ -282,6 +282,8 @@ activities:
 
 Activities marked with `iteration_scoped: true` store their outputs as arrays, with one entry per iteration. This allows downstream activities to access the entire history of results.
 
+Over the REST API, `GET /api/v1/workflows/{id}/activities/{key}/output` returns the same history as `iteration_outputs` (see the [API Reference](api-reference.md#get-activity-output)).
+
 ### Storage Format
 
 Outputs are grouped by name as arrays:

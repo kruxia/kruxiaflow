@@ -139,7 +139,7 @@ publishes the port on `127.0.0.1` only).
 |-----------------------------|----------------------------------------------------------|
 | `get_workflow_status`       | Status, optionally per-activity detail                   |
 | `list_workflows`            | Paginated list with status filter                        |
-| `get_activity_output`       | One activity's output, cost, and files                   |
+| `get_activity_output`       | One activity's output, cost, files, and loop rounds      |
 | `get_workflow_output`       | All outputs in one call, terminal activities marked      |
 | `get_workflow_cost`         | Cost summary with budget utilisation                     |
 | `get_workflow_cost_history` | Token-level line items: fallbacks, cache hits, budget events |

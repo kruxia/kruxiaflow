@@ -295,6 +295,55 @@ async fn test_get_activity_output_success(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../migrations")]
+async fn test_get_activity_output_returns_every_loop_round(pool: PgPool) {
+    let server = setup_test_server(pool.clone()).await;
+    let token = get_test_token(&server).await;
+
+    let def_name = "test_activity_output_rounds";
+    deploy_test_workflow(&server, &token, def_name).await;
+    let workflow_id = submit_workflow(&server, &token, def_name).await;
+
+    // An iteration-scoped activity after three rounds
+    let state_json = json!({
+        "status": "completed",
+        "iteration": 3,
+        "outputs": {"result": "round 2"},
+        "iteration_outputs": {"result": ["round 0", "round 1", "round 2"]},
+        "completed_at": "2025-12-05T10:00:00Z",
+        "depends_on": []
+    });
+    sqlx::query(
+        "UPDATE workflows SET activities = jsonb_set(activities, $2::text[], $3::jsonb) WHERE id = $1",
+    )
+    .bind(workflow_id)
+    .bind(["step1"])
+    .bind(state_json)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let auth = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
+    let response = server
+        .get(&format!("/api/v1/workflows/{}/activities/step1/output", workflow_id))
+        .add_header(HeaderName::from_static("authorization"), auth.clone())
+        .await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+    let body: GetActivityOutputResponse = response.json();
+    assert_eq!(body.output.as_ref().unwrap()["result"], "round 2");
+    let rounds = &body.iteration_outputs.as_ref().expect("iteration_outputs")["result"];
+    assert_eq!(rounds, &vec![json!("round 0"), json!("round 1"), json!("round 2")]);
+
+    // A plain activity has no iteration_outputs in the response
+    complete_activity_with_output(&pool, workflow_id, "step1").await;
+    let response = server
+        .get(&format!("/api/v1/workflows/{}/activities/step1/output", workflow_id))
+        .add_header(HeaderName::from_static("authorization"), auth)
+        .await;
+    let raw: serde_json::Value = response.json();
+    assert!(raw.get("iteration_outputs").is_none());
+}
+
+#[sqlx::test(migrations = "../migrations")]
 async fn test_get_activity_output_not_completed(pool: PgPool) {
     let server = setup_test_server(pool.clone()).await;
     let token = get_test_token(&server).await;

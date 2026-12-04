@@ -96,7 +96,8 @@ fn default_limit() -> Option<i64> {
         \n\
         When to use: After a workflow completes or an activity finishes, to \
         retrieve intermediate or final results. The activity must be in \
-        'completed' status.",
+        'completed' status. For an iteration_scoped loop activity, \
+        iteration_outputs lists every round's outputs.",
     read_only_hint = true,
     idempotent_hint = true
 )]
@@ -398,7 +399,7 @@ pub async fn run_get_activity_output(
                 })
                 .collect();
 
-            text_response(&serde_json::json!({
+            let mut response = serde_json::json!({
                 "workflow_id": result.workflow_id.to_string(),
                 "activity_key": result.activity_key,
                 "status": result.status,
@@ -406,7 +407,12 @@ pub async fn run_get_activity_output(
                 "cost_usd": result.cost_usd.to_f64().unwrap_or(0.0),
                 "completed_at": result.completed_at.map(|t| t.to_rfc3339()),
                 "files": files,
-            }))
+            });
+            // Every round of an iteration_scoped activity
+            if let Some(rounds) = result.iteration_outputs {
+                response["iteration_outputs"] = serde_json::json!(rounds);
+            }
+            text_response(&response)
         }
         Err(kruxiaflow_core::workflow::OutputQueryError::WorkflowNotFound(_)) => {
             error_response(&serde_json::json!({

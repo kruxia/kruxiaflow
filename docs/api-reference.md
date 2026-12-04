@@ -675,6 +675,28 @@ Returns output from a specific activity, including file references.
 }
 ```
 
+For an `iteration_scoped: true` activity (see [Loops](loops-guide.md)),
+`output` holds the last round, and `iteration_outputs` holds every round,
+grouped by output name, one entry per round in order. It's the same list a
+template reads as `{{ step.result }}`:
+
+```json
+{
+  "activity_key": "rewrite",
+  "output": {"result": {"content": "Third section, rewritten"}},
+  "iteration_outputs": {
+    "result": [
+      {"content": "First section, rewritten"},
+      {"content": "Second section, rewritten"},
+      {"content": "Third section, rewritten"}
+    ]
+  }
+}
+```
+
+`iteration_outputs` is absent for other activities. `GET /api/v1/workflows/:workflow_id`
+shows only each activity's latest output.
+
 **Error Responses**:
 - `400 Bad Request` - Activity not completed
 - `404 Not Found` - Workflow or activity not found

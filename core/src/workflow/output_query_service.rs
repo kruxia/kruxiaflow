@@ -75,6 +75,10 @@ pub struct ActivityOutputResult {
     pub activity_key: String,
     pub status: WorkflowActivityStatus,
     pub output: Option<serde_json::Value>,
+    /// Every round's outputs of an `iteration_scoped` activity, grouped by
+    /// output name: `{"result": [round 0, round 1, ...]}`. `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_outputs: Option<HashMap<String, Vec<serde_json::Value>>>,
     pub cost_usd: Decimal,
     pub completed_at: Option<DateTime<Utc>>,
     pub files: Vec<FileInfo>,
@@ -177,6 +181,12 @@ impl OutputQueryService {
 
         // Extract output
         let output = activity_json.get("outputs").cloned();
+        let iteration_outputs = activity_json
+            .get("iteration_outputs")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| OutputQueryError::DeserializationError(e.to_string()))?;
 
         // Extract completed_at
         let completed_at = activity_json
@@ -198,6 +208,7 @@ impl OutputQueryService {
             activity_key: activity_key.to_string(),
             status,
             output,
+            iteration_outputs,
             cost_usd: row.cost_usd,
             completed_at,
             files,
@@ -685,6 +696,7 @@ mod tests {
             activity_key: "step1".to_string(),
             status: WorkflowActivityStatus::Completed,
             output: Some(json!({"answer": 42})),
+            iteration_outputs: None,
             cost_usd: rust_decimal::Decimal::new(50, 4),
             completed_at: None,
             files: vec![],

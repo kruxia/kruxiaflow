@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Every round of a loop step over REST (#76).**
+  `GET /api/v1/workflows/{id}/activities/{key}/output` now returns
+  `iteration_outputs` for an `iteration_scoped: true` activity: every round's
+  outputs grouped by name, one entry per round, the same list templates read
+  as `{{ step.result }}`. Before this only templates could see earlier rounds,
+  and the REST API returned the last one. The field is absent for other
+  activities.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed

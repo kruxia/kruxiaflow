@@ -105,6 +105,14 @@ pub struct GetActivityOutputResponse {
     #[schema(example = json!({"summary": "Document analysis complete", "categories": ["finance", "legal"], "confidence": 0.95}))]
     pub output: Option<serde_json::Value>,
 
+    /// Every round's outputs of an `iteration_scoped` activity, grouped by
+    /// output name, one entry per round in order (the list a template sees
+    /// as `{{ step.result }}`). Absent for other activities; `output` holds
+    /// the last round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>, example = json!({"result": [{"content": "round 0"}, {"content": "round 1"}]}))]
+    pub iteration_outputs: Option<std::collections::HashMap<String, Vec<serde_json::Value>>>,
+
     /// Total cost in USD for this activity
     #[schema(example = "0.0023")]
     pub cost_usd: Decimal,
@@ -124,6 +132,7 @@ impl From<kruxiaflow_core::workflow::ActivityOutputResult> for GetActivityOutput
             activity_key: result.activity_key,
             status: result.status,
             output: result.output,
+            iteration_outputs: result.iteration_outputs,
             cost_usd: result.cost_usd,
             completed_at: result.completed_at,
             files: result.files.into_iter().map(FileInfo::from).collect(),
@@ -292,6 +301,7 @@ mod tests {
             activity_key: "analyze".to_string(),
             status: WorkflowActivityStatus::Completed,
             output: Some(serde_json::json!({"summary": "done"})),
+            iteration_outputs: None,
             cost_usd: Decimal::from_str("0.01").unwrap(),
             completed_at: Some(Utc::now()),
             files: vec![kruxiaflow_core::workflow::FileInfo {
