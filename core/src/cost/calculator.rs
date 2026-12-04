@@ -656,10 +656,12 @@ mod tests {
 
     #[sqlx::test(migrations = "../migrations")]
     async fn test_any_model_row_prices_unlisted_models(pool: PgPool) {
-        sqlx::query("INSERT INTO llm_providers (name, display_name) VALUES ('selfhost', 'Self-hosted')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO llm_providers (name, display_name) VALUES ('selfhost', 'Self-hosted')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO llm_models (provider, name, display_name, input_price_per_million, output_price_per_million)
              VALUES ('selfhost', '*', 'Any', 0, 0), ('selfhost', 'listed', 'Listed', 2, 4)",
@@ -695,8 +697,14 @@ mod tests {
             ("nonexistent".to_string(), "model".to_string()),
         ];
         let pricing = calculator.batch_get_pricing(&models).await.unwrap();
-        assert_eq!(pricing["selfhost/listed"].input_price_per_million, Decimal::from(2));
-        assert_eq!(pricing["selfhost/my-alias"].input_price_per_million, Decimal::ZERO);
+        assert_eq!(
+            pricing["selfhost/listed"].input_price_per_million,
+            Decimal::from(2)
+        );
+        assert_eq!(
+            pricing["selfhost/my-alias"].input_price_per_million,
+            Decimal::ZERO
+        );
         assert!(!pricing.contains_key("nonexistent/model"));
         assert!(!pricing.contains_key("selfhost/*"));
     }
