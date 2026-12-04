@@ -13,13 +13,22 @@ Y is true."
 
 ## The model
 
-Every dependency edge has two states for the dependent activity:
+An activity waits until every one of its prerequisites is **terminal**:
+`completed`, `failed` or `skipped`. Until then it is "not ready", and no
+condition is evaluated. Once they all are, each dependency edge is in one
+of two states:
 
-- **Applicable**: the prerequisite has completed AND every condition on
-  that edge evaluates to `true`.
-- **Not applicable**: the prerequisite has completed AND at least one
-  condition evaluates to `false`. (Or the prerequisite hasn't completed
-  yet — but that's just "not ready" rather than "skipped.")
+- **Applicable**:
+  - an edge **without** conditions: the prerequisite `completed`;
+  - an edge **with** conditions: every condition evaluates to `true`,
+    **whatever state the prerequisite ended in**: `completed`, `failed`
+    or `skipped`.
+- **Not applicable**: at least one condition evaluates to `false`.
+
+An edge without conditions on a prerequisite that `failed` or was
+`skipped` doesn't schedule the activity. An edge with conditions is the
+way to run a step after a failure or a skip: see
+[Conditions on a failed or skipped prerequisite](#conditions-on-a-failed-or-skipped-prerequisite).
 
 Decision rule:
 
@@ -100,6 +109,57 @@ depends_on:
     conditions: ["{{ classify.result.should_archive == true }}"]
 ```
 
+## Conditions on a failed or skipped prerequisite
+
+A condition is evaluated on any terminal prerequisite, not only a
+completed one. That is what lets a step route on a failure or a skip:
+
+```yaml
+- key: notify_failure
+  depends_on:
+    - activity_key: charge_card
+      conditions: ["{{ charge_card.status == 'failed' }}"]
+
+- key: give_up
+  depends_on:
+    - activity_key: checks_passed
+      conditions: ["{{ checks_passed.status == 'skipped' }}"]
+```
+
+It also has two consequences for every conditional edge:
+
+1. **A condition that reads a result needs a status guard.** A step that
+   was skipped, or that failed, has no `result`, so
+   `{{ classify.result.score > 0.5 }}` on a skipped `classify` fails the
+   activity with `TEMPLATE_ERROR`. Check the status first; `and` stops at
+   the first false operand, so the result is read only when there is one:
+
+   ```yaml
+   conditions: ["{{ classify.status == 'completed' and classify.result.score > 0.5 }}"]
+   ```
+
+2. **A condition that doesn't mention its prerequisite runs after a
+   failure.** A failed activity doesn't end the workflow at once: the
+   workflow is marked `failed` once every activity is terminal, and the
+   steps after the failure are still scheduled by their conditions. So this
+   `publish` runs even when `render` failed, on a missing result:
+
+   ```yaml
+   - key: publish
+     depends_on:
+       - activity_key: render
+         conditions: ["{{ INPUT.publish }}"]
+   ```
+
+   Guard it on the prerequisite's status to run it only after a success:
+
+   ```yaml
+         conditions: ["{{ render.status == 'completed' and INPUT.publish }}"]
+   ```
+
+The same applies to `{% if %}` blocks in parameters: use
+`{% if step.status == 'completed' %}` around `{{ step.result... }}`.
+
 ## Branching: archive vs. draft (mutually exclusive)
 
 Forward-edge conditions are how you implement classic if/else fanout:
@@ -133,6 +193,8 @@ single edge are AND'd.
 | `conditions: ["{{x == true}}", "{{y == true}}"]` on one edge | Either condition gates | Both must be true (AND within edge) |
 | Multiple `depends_on` edges, each with conditions | Both conditions must hold | Either condition is enough (OR across edges) |
 | `{% if step is defined %}` around `{{ step.result... }}` | Guards a step that hasn't run | Always true: every activity is in the context. Use `{% if step.status == 'completed' %}`; an unguarded reference fails the activity with `TEMPLATE_ERROR` |
+| `conditions: ["{{ INPUT.publish }}"]` on an edge from `render` | Runs after `render` succeeds, if asked | Also runs after `render` **failed** or was skipped: a conditional edge is applicable on any terminal prerequisite. Add `render.status == 'completed' and` |
+| `conditions: ["{{ step.result.x }}"]` | Not applicable when `step` was skipped | Fails the activity with `TEMPLATE_ERROR`: a skipped step has no `result`. Check `step.status == 'completed' and` first |
 
 ## See also
 

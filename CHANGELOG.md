@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **Conditions on a failed or skipped prerequisite (#77).** The model in
+  `docs/conditional-branching.md` said a conditional edge is applicable when
+  its prerequisite completed and its conditions hold. Conditions are in fact
+  evaluated once the prerequisite is terminal, so a conditional edge is also
+  followed after a failure or a skip. The guide now says so, adds a section
+  with the two consequences (a condition that reads a result needs a status
+  guard, and a condition that doesn't mention its prerequisite runs after a
+  failure), and adds both to the pitfalls table. No behavior change.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed
