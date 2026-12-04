@@ -58,6 +58,7 @@ fn parse_event_type(s: &str) -> Result<WorkflowEventType, String> {
         "ActivityFailed" => Ok(WorkflowEventType::ActivityFailed),
         "WorkflowCompleted" => Ok(WorkflowEventType::WorkflowCompleted),
         "WorkflowFailed" => Ok(WorkflowEventType::WorkflowFailed),
+        "WorkflowCancelled" => Ok(WorkflowEventType::WorkflowCancelled),
         other => Err(format!("Invalid event type: '{}'", other)),
     }
 }

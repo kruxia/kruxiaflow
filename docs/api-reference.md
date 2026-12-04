@@ -339,7 +339,7 @@ Authorization: Bearer <token>
 ```
 
 **Query Parameters**:
-- `status` - Filter by workflow status (`created`, `running`, `completed`, `failed`, `paused`)
+- `status` - Filter by workflow status (`created`, `running`, `completed`, `failed`, `paused`, `cancelled`)
 - `definition_name` - Filter by workflow definition
 - `created_after` - ISO 8601 timestamp
 - `created_before` - ISO 8601 timestamp
@@ -405,10 +405,81 @@ Authorization: Bearer <token>
 }
 ```
 
+**Workflow Status Values**: `created`, `running`, `completed`, `failed`, `paused`, `cancelled` (see [Cancel Workflow](#cancel-workflow))
+
 **Activity Status Values**: `not_scheduled`, `waiting` (for a signal, see [Signals](signals.md)), `pending`, `running`, `completed`, `failed`, `skipped`
 
 Each activity's `error` holds the message from its most recent failure; the
 workflow-level `error_message` surfaces a failed activity's error directly.
+
+---
+
+### Cancel Workflow
+
+```http
+POST /api/v1/workflows/:workflow_id/cancel
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+Ends a workflow that has not ended, with the status `cancelled`.
+
+**Request Body** (optional):
+```json
+{
+  "reason": "Draft withdrawn by its author"
+}
+```
+
+- `reason` - Optional, at most 1000 characters. The workflow's
+  `error_message` becomes `Workflow cancelled: <reason>`, or
+  `Workflow cancelled` without one.
+
+A request with no body cancels with no reason.
+
+**Response** (202 Accepted):
+```json
+{
+  "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+  "outcome": "requested",
+  "message": "Cancellation requested"
+}
+```
+
+Cancellation is asynchronous. The request is recorded as a
+`WorkflowCancelled` event, and the orchestrator applies it in order with the
+workflow's other events, normally within milliseconds; read the workflow to
+see its status become `cancelled`. If the workflow completes or fails before
+the request is applied, it keeps that status.
+
+When the cancellation is applied:
+
+- Nothing more is scheduled for the workflow.
+- Queued activities that no worker has claimed are withdrawn, including
+  delayed ones and retries waiting out their backoff.
+- Open signal waits are closed and held signals are discarded. A signal sent
+  afterwards gets `"signaled": false` with the reason `workflow_ended`.
+- Activities that had not started (`not_scheduled`, `waiting`, or queued and
+  withdrawn) become `skipped`.
+- **Activities that are already running are not interrupted.** Each finishes
+  on its own: its outputs and reported cost are recorded, and it shows
+  `pending` until then and `completed` or `failed` afterwards. If one fails
+  after the cancellation it is not retried, and one whose worker never
+  reports is failed when its timeout passes.
+- The workflow's `unique_key` is released, as for a failed workflow: the
+  submission can be made again under the same key.
+
+**Other Responses**:
+
+| Situation                                                   | Status | Body                                                                                                 |
+|-------------------------------------------------------------|--------|------------------------------------------------------------------------------------------------------|
+| The workflow is already cancelled                           | 200    | `{"workflow_id": "...", "outcome": "already_cancelled", "message": "Workflow is already cancelled"}` |
+| No such workflow                                            | 404    | `NOT_FOUND`                                                                                          |
+| The workflow has already completed or failed                | 409    | `CONFLICT`: `Workflow '<id>' has already completed and cannot be cancelled`                          |
+| `reason` too long, or a body that is not the request's JSON | 422    | `VALIDATION_ERROR`, with the field in `details.field_errors`                                         |
+| `workflow_id` is not a UUID                                 | 400    | `Invalid URL: UUID parsing failed: ...` (plain text)                                                 |
+
+Cancelling twice is safe: the second request publishes nothing.
 
 ---
 
@@ -548,6 +619,11 @@ Sends a signal to a waiting activity within a workflow. For the
 `wait_for_signal` setting, timeouts, and how the activity reads the data
 (`{{SIGNAL}}`), see [Signals: Human-in-the-Loop Waits](signals.md).
 
+A wait's `timeout_seconds` is optional. A wait declared without it has no
+timeout: it stays open until a signal with its `event_name` arrives, or until
+its workflow ends. Its definition may not give `on_timeout`; one that does is
+refused at deployment with a `422 VALIDATION_ERROR`.
+
 **Request Body**:
 ```json
 {
@@ -567,8 +643,10 @@ Sends a signal to a waiting activity within a workflow. For the
 A wait takes one signal, with or without `data`. Once a signal has been
 accepted, another signal for the same wait gets `"signaled": false` (its
 `data` is not used), and so does a signal for a wait whose timeout has
-already expired. A 500 response means the signal was not taken (the wait is
-still open), so it can be retried.
+already expired. When a workflow ends, the waits it still has open are closed:
+a signal for one gets `"signaled": false` with the reason `workflow_ended`.
+A 500 response means the signal was not taken (the wait is still open), so it
+can be retried.
 
 **Response** (200 OK):
 ```json
@@ -592,7 +670,7 @@ When the activity is not waiting, the signal is not delivered
 | `false` | `not_waiting`      | The activity waits for `event_name`, but not right now; a later signal can succeed |
 | `false` | `unknown_workflow` | No such workflow                                                                   |
 | `false` | `unknown_activity` | The workflow has no activity `activity_key` that waits for `event_name`            |
-| `false` | `workflow_ended`   | The workflow has completed or failed                                               |
+| `false` | `workflow_ended`   | The workflow has completed, failed or been cancelled                               |
 | `false` | `hold_limit`       | The activity already holds 100 signals for `event_name`                            |
 
 **Holding early signals.** A wait declared with `hold_early: true` keeps a
@@ -1031,7 +1109,12 @@ Content-Type: application/json
   recorded as one cost row. With `usage`: cost **not covered by the entries**
   (e.g., a paid non-LLM API) — never repeat entry costs here.
 - `usage` - Optional, one entry per LLM call made inside the activity. Each
-  entry becomes an `activity_costs` row that counts against budgets. Per entry:
+  entry becomes an `activity_costs` row that counts against budgets. Once the
+  recorded cost reaches a budget whose action is `abort`, budgeted activities
+  (LLM activities, activities run by a worker other than `std`, and those
+  with `settings.budget`) are no longer scheduled
+  (see [Budget Configuration](budget-configuration.md#budget-enforcement-behavior)).
+  Per entry:
   - `provider`, `model` - Required, matched against the `llm_models` catalog
   - `input_tokens` - Prompt tokens, including cache reads
   - `output_tokens` - Completion tokens
@@ -1093,7 +1176,9 @@ Content-Type: application/json
 - `cost_usd`, `usage` - Optional, same semantics as on completion. A failed
   attempt that made LLM calls still spent the money; it is recorded under the
   failing attempt number **before** any retry is scheduled, so the retry's
-  budget check already sees the spend.
+  budget check already sees the spend: if the activity is budgeted and the
+  spend reaches a budget whose action is `abort`, the retry is withdrawn and
+  the activity fails.
 
 **Response** (200 OK):
 ```json
@@ -1448,6 +1533,7 @@ All endpoints return structured error responses:
 | GET    | /api/v1/workflows                                     | List workflows             |
 | GET    | /api/v1/workflows/:workflow_id                        | Get workflow               |
 | POST   | /api/v1/workflows/:workflow_id/signal                 | Signal an activity         |
+| POST   | /api/v1/workflows/:workflow_id/cancel                 | Cancel workflow            |
 | GET    | /api/v1/workflows/:workflow_id/output                 | Get workflow output        |
 | GET    | /api/v1/workflows/:id/activities/:key/output          | Get activity output        |
 | GET    | /api/v1/workflows/:id/activities/:key/files/:filename | Download activity file     |

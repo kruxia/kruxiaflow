@@ -203,8 +203,8 @@ fn test_activity_settings_with_all_options() {
         }),
         timeout_seconds: Some(30),
         budget: Some(kruxiaflow_core::workflow::BudgetSettings {
-            limit: Decimal::from_str("10.0").unwrap(),
-            action: kruxiaflow_core::workflow::BudgetAction::Abort,
+            limit: Some(Decimal::from_str("10.0").unwrap()),
+            action: Some(kruxiaflow_core::workflow::BudgetAction::Abort),
         }),
         cache: true,
         cache_ttl: Some(3600),
@@ -338,8 +338,8 @@ fn test_retry_policy_clone() {
 #[test]
 fn test_budget_settings_serialization() {
     let settings = kruxiaflow_core::workflow::BudgetSettings {
-        limit: Decimal::from_str("25.50").unwrap(),
-        action: kruxiaflow_core::workflow::BudgetAction::Abort,
+        limit: Some(Decimal::from_str("25.50").unwrap()),
+        action: Some(kruxiaflow_core::workflow::BudgetAction::Abort),
     };
 
     let json = serde_json::to_string(&settings).unwrap();
@@ -351,14 +351,14 @@ fn test_budget_settings_serialization() {
 fn test_budget_settings_deserialization() {
     let json = r#"{"limit": 10.0, "action": "abort"}"#;
     let settings: kruxiaflow_core::workflow::BudgetSettings = serde_json::from_str(json).unwrap();
-    assert_eq!(settings.limit, Decimal::from_str("10.0").unwrap());
+    assert_eq!(settings.limit, Some(Decimal::from_str("10.0").unwrap()));
 }
 
 #[test]
 fn test_budget_settings_clone() {
     let settings1 = kruxiaflow_core::workflow::BudgetSettings {
-        limit: Decimal::from_str("15.0").unwrap(),
-        action: kruxiaflow_core::workflow::BudgetAction::Continue,
+        limit: Some(Decimal::from_str("15.0").unwrap()),
+        action: Some(kruxiaflow_core::workflow::BudgetAction::Continue),
     };
 
     let settings2 = settings1.clone();

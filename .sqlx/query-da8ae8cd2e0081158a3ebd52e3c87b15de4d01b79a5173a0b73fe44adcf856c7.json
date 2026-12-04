@@ -40,7 +40,8 @@
                 "running",
                 "completed",
                 "failed",
-                "paused"
+                "paused",
+                "cancelled"
               ]
             }
           }
@@ -68,7 +69,8 @@
                 "running",
                 "completed",
                 "failed",
-                "paused"
+                "paused",
+                "cancelled"
               ]
             }
           }

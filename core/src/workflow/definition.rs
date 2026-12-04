@@ -852,22 +852,87 @@ pub struct ActivitySettings {
 
 /// Settings for activities that wait for external signals
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    try_from = "wait_for_signal_fields::WaitForSignalSettings",
+    into = "wait_for_signal_fields::WaitForSignalSettings"
+)]
 pub struct WaitForSignalSettings {
     /// The event name to wait for (matched against signal requests)
     pub event_name: String,
 
-    /// Timeout in seconds before taking the on_timeout action
-    pub timeout_seconds: u64,
+    /// Timeout in seconds before taking the on_timeout action. `None` is a
+    /// wait with no timeout: it ends only when its signal arrives (#70)
+    pub timeout_seconds: Option<u64>,
 
-    /// Action to take when timeout occurs (default: fail)
-    #[serde(default)]
+    /// Action to take when timeout occurs (default: fail). Never taken by a
+    /// wait with no timeout, which a definition cannot give one
     pub on_timeout: OnTimeout,
 
     /// Hold a signal that arrives while this activity is not waiting, and
     /// deliver it (oldest first) when the activity next waits, instead of
     /// refusing it (default: false)
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold_early: bool,
+}
+
+/// [`WaitForSignalSettings`] as a definition writes it.
+mod wait_for_signal_fields {
+    use super::OnTimeout;
+    use serde::{Deserialize, Serialize};
+
+    /// `on_timeout` is optional here so that giving it without
+    /// `timeout_seconds` can be told from leaving it out, and refused: it
+    /// would describe a timeout the wait doesn't have. It is written back
+    /// only for a wait with a timeout, so a wait with none reads as it was
+    /// deployed.
+    ///
+    /// Named as the settings are, in a module of its own, because serde's
+    /// errors name the struct they expected ("expected struct
+    /// WaitForSignalSettings").
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct WaitForSignalSettings {
+        pub(super) event_name: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) timeout_seconds: Option<u64>,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(super) on_timeout: Option<OnTimeout>,
+
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub(super) hold_early: bool,
+    }
+}
+use wait_for_signal_fields::WaitForSignalSettings as WaitForSignalFields;
+
+impl TryFrom<WaitForSignalFields> for WaitForSignalSettings {
+    type Error = String;
+
+    fn try_from(fields: WaitForSignalFields) -> Result<Self, Self::Error> {
+        if fields.timeout_seconds.is_none() && fields.on_timeout.is_some() {
+            return Err(format!(
+                "wait_for_signal for event '{}' sets `on_timeout` without `timeout_seconds`: \
+                 a wait with no timeout never times out, so remove `on_timeout` or add `timeout_seconds`",
+                fields.event_name
+            ));
+        }
+        Ok(Self {
+            event_name: fields.event_name,
+            timeout_seconds: fields.timeout_seconds,
+            on_timeout: fields.on_timeout.unwrap_or_default(),
+            hold_early: fields.hold_early,
+        })
+    }
+}
+
+impl From<WaitForSignalSettings> for WaitForSignalFields {
+    fn from(settings: WaitForSignalSettings) -> Self {
+        Self {
+            event_name: settings.event_name,
+            on_timeout: settings.timeout_seconds.map(|_| settings.on_timeout),
+            timeout_seconds: settings.timeout_seconds,
+            hold_early: settings.hold_early,
+        }
+    }
 }
 
 /// Action to take when a signal wait times out
@@ -994,15 +1059,73 @@ pub enum BackoffStrategy {
     Fixed,
 }
 
-/// Budget configuration for activity
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Budget configuration, for a workflow or for one activity.
+///
+/// A workflow's budget alone stops the activities that may spend: the
+/// built-in LLM activities and every activity run by a worker other than
+/// `std`. They are *budgeted* and are not scheduled once a budget is spent.
+/// The `std` worker's other activities cost nothing and are never refused for
+/// budget.
+///
+/// On an activity, `settings.budget` changes that for the one activity. It
+/// need not have a limit of its own: on a `std` activity, `budget: {}` or
+/// `budget: {action: abort}` makes it budgeted, spending from the workflow's
+/// budget; on another worker's activity that spends nothing,
+/// `budget: {action: continue}` exempts it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(from = "budget_fields::BudgetSettings")]
 pub struct BudgetSettings {
-    /// Budget limit in USD
-    pub limit: Decimal,
+    /// Budget limit in USD. `None` on an activity: no limit of its own, only
+    /// the workflow's. `None` on a workflow: the limit comes with the
+    /// submission, if at all
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Decimal>,
 
-    /// Action when budget exceeded
-    #[serde(default)]
-    pub action: BudgetAction,
+    /// Action when the budget is reached. A budget with a limit always has
+    /// one (`abort` unless the definition says otherwise). One without a
+    /// limit has one only if the definition states it; otherwise the
+    /// workflow's action applies (see [`BudgetSettings::action_or`])
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<BudgetAction>,
+}
+
+impl BudgetSettings {
+    /// This budget's action, or `inherited` if it states none
+    pub fn action_or(&self, inherited: BudgetAction) -> BudgetAction {
+        self.action.clone().unwrap_or(inherited)
+    }
+}
+
+/// [`BudgetSettings`] as a definition writes it.
+mod budget_fields {
+    use super::BudgetAction;
+    use rust_decimal::Decimal;
+    use serde::Deserialize;
+
+    /// Named as the settings are, in a module of its own, because serde's
+    /// errors name the struct they expected.
+    #[derive(Deserialize)]
+    pub(super) struct BudgetSettings {
+        #[serde(default)]
+        pub(super) limit: Option<Decimal>,
+
+        #[serde(default)]
+        pub(super) action: Option<BudgetAction>,
+    }
+}
+
+impl From<budget_fields::BudgetSettings> for BudgetSettings {
+    fn from(fields: budget_fields::BudgetSettings) -> Self {
+        Self {
+            // A budget with a limit defaults to `abort`, and is stored with
+            // it, as it always has been. One without a limit keeps "not
+            // stated", so that it follows the workflow's action.
+            action: fields
+                .action
+                .or_else(|| fields.limit.map(|_| BudgetAction::Abort)),
+            limit: fields.limit,
+        }
+    }
 }
 
 /// Action to take when budget is exceeded
@@ -3272,8 +3395,8 @@ activities:
     fn test_budget_settings_serde() {
         let json = r#"{"limit":"10.00","action":"continue"}"#;
         let settings: BudgetSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.limit, Decimal::new(1000, 2));
-        assert_eq!(settings.action, BudgetAction::Continue);
+        assert_eq!(settings.limit, Some(Decimal::new(1000, 2)));
+        assert_eq!(settings.action, Some(BudgetAction::Continue));
     }
 
     // ========================================================================

@@ -1,10 +1,10 @@
 # Budget Configuration Guide
 
-This guide explains how to configure budget limits and cost tracking for Kruxia Flow workflows that use LLM activities.
+This guide explains how to configure budget limits and cost tracking for Kruxia Flow workflows whose activities spend money: the built-in LLM activities, and activities run by your own workers that report what they spent.
 
 ## Overview
 
-Kruxia Flow provides first-class budget enforcement for workflows that use usage-based activities like LLM API calls. Budget tracking operates at two levels:
+Kruxia Flow provides first-class budget enforcement for workflows that use usage-based activities like LLM API calls. A workflow budget alone stops **budgeted activities**, the ones that may spend: the built-in LLM activities and every activity run by a worker other than `std`. The `std` worker's other activities cost nothing and are never stopped by a budget. Budget tracking operates at two levels:
 
 1. **Activity-level budgets**: Per-activity spending limits with retry budgets
 2. **Workflow-level budgets**: Total spending limits across all activities
@@ -32,18 +32,37 @@ activities:
 
 **Budget Settings**:
 
-| Field         | Type   | Required | Description                                    |
-|---------------|--------|----------|------------------------------------------------|
-| `limit`   | number | Yes      | Maximum spend in USD for the workflow          |
-| `action`      | string | No       | Action when budget exceeded: `abort` (default) or `continue` |
+| Field    | Type   | Required | Description                                                  |
+|----------|--------|----------|--------------------------------------------------------------|
+| `limit`  | number | Yes      | Maximum spend in USD for the workflow                        |
+| `action` | string | No       | Action when budget exceeded: `abort` (default) or `continue` |
 
 **Actions**:
-- `abort`: Immediately stop workflow execution when budget is exceeded
-- `continue`: Log warning but continue execution (for monitoring)
+- `abort`: Once the recorded cost reaches the limit, budgeted activities are
+  not run (see [Budget Enforcement Behavior](#budget-enforcement-behavior))
+- `continue`: Keep running; the cost rows show that the budget was reached
+  (for monitoring)
+
+`limit` can be left out of the definition when the limit comes with the
+submission: `settings: {budget: {action: continue}}` then says what a
+submitted limit does.
+
+A limit given when the workflow is submitted (`budget_limit_usd` on the MCP
+server's `submit_workflow` tool) replaces the definition's limit for that run.
+If the definition has no `settings.budget`, the action is `abort`.
 
 ### Activity-Level Budget
 
-Control spending for individual activities (useful with retries):
+`settings.budget` on an activity gives the activity a limit of its own, and
+can change whether a budget stops it (see
+[Which Activities a Budget Can Stop](#which-activities-a-budget-can-stop)).
+
+| Field    | Type   | Required | Description                                                                                                    |
+|----------|--------|----------|----------------------------------------------------------------------------------------------------------------|
+| `limit`  | number | No       | Maximum spend in USD for this activity, over all its attempts and loop rounds                                  |
+| `action` | string | No       | `abort` or `continue`. With a `limit`, `abort` unless stated; without one, the workflow's action unless stated |
+
+With a limit, it controls spending for the one activity (useful with retries):
 
 ```yaml
 activities:
@@ -66,19 +85,135 @@ activities:
 
 **Use case**: Prevent runaway costs from repeated retries or expensive LLM calls.
 
+### Which Activities a Budget Can Stop
+
+A workflow's budget needs nothing on the activities: once it is spent it stops
+every activity that may spend. These are the **budgeted** activities:
+
+- `llm_prompt` and `embedding`;
+- every activity run by a worker other than `std`. Your own worker can report
+  a cost for anything it runs, and the engine cannot tell in advance whether
+  it will, so it does not let one start once the budget is spent;
+- any activity whose definition has `settings.budget`.
+
+The `std` worker's other activities (`echo`, `http_request`, a signal wait and
+the rest) cost nothing, so they are **not budgeted** and are never refused for
+budget, whatever has been spent: a step that posts a result, records a
+decision or cleans up still runs after the money is gone.
+
+`settings.budget` on an activity changes this for that one activity:
+
+| On the activity                                            | Effect                                                                            |
+|------------------------------------------------------------|-----------------------------------------------------------------------------------|
+| `budget: {action: continue}` on your own worker's activity | Exempt: it runs whatever has been spent. For a step that spends nothing           |
+| `budget: {}` on a `std` activity                           | Budgeted: not run once the workflow's budget is spent (a call to a paid API, say) |
+| `budget: {limit: 0.50}` on any activity                    | Budgeted, with a limit of its own as well as the workflow's                       |
+
+```yaml
+activities:
+  - key: draft            # budgeted: run by a worker other than std
+    worker: custom
+    activity_name: write_draft
+
+  - key: post_result      # exempt: this step of the worker spends nothing
+    worker: custom
+    activity_name: post_to_tracker
+    depends_on: [draft]
+    settings:
+      budget:
+        action: continue
+
+  - key: lookup           # budgeted: a std activity that calls a paid API
+    worker: std
+    activity_name: http_request
+    parameters:
+      url: https://api.example.com/paid-lookup
+    settings:
+      budget: {}
+```
+
+An empty `budget:` key (YAML null) is **not** a budget: write `{}` or give it
+a field.
+
 ---
 
 ## Budget Enforcement Behavior
 
-### Pre-Execution Check
+The engine enforces a budget on **recorded cost**: what activities have
+already reported. A limit is **reached** when the recorded cost equals or
+passes it. Once a budget is spent, the budgeted activities that would spend
+more are not run, and the steps that depend on them are skipped. Nothing else
+in the workflow is affected.
 
-Before executing an activity, the orchestrator:
+```mermaid
+flowchart TB
+    Ready["An activity is ready to run"]
+    Budgeted{"Is it budgeted?<br/>llm_prompt, embedding,<br/>a worker other than std,<br/>or has settings.budget"}
+    Reached{"Budget reached<br/>and action is abort?"}
+    Refuse["Fails without running<br/>Budget exceeded before execution"]
+    Skip["Steps that depend on it are skipped<br/>unless a condition picks the failure"]
+    Queue["Activity is queued"]
+    Others["Activities that do not depend on it<br/>run as usual"]
 
-1. Queries current workflow cost from database
-2. Compares against `budget.limit`
-3. If budget exceeded:
-   - `abort`: Fail the activity with `BudgetExceeded` error
-   - `continue`: Log warning and proceed
+    Ready --> Budgeted
+    Budgeted -->|no| Queue
+    Budgeted -->|yes| Reached
+    Reached -->|no| Queue
+    Reached -->|yes| Refuse
+    Refuse --> Skip
+    Refuse --> Others
+```
+
+### Before a Budgeted Activity Is Scheduled
+
+Before the orchestrator queues a budgeted activity, and before a retry of it
+runs, it compares the cost recorded so far with the limits:
+
+1. the workflow's cost with the workflow's limit;
+2. the activity's own cost, over all its attempts and loop rounds, with its
+   `settings.budget.limit`, if it has one.
+
+If either limit is reached:
+
+- `abort`: the activity is not queued. It fails with
+  `Budget exceeded before execution: ...`, and its dependents are skipped
+  unless a condition picks the failure
+  (`"{{step.status == 'failed'}}"`). A retry that was already requeued is
+  withdrawn.
+- `continue`: the activity runs.
+
+The action is the one the activity's own `settings.budget` states, otherwise
+the workflow's, otherwise `abort`.
+
+`llm_prompt` and `embedding` are checked on an estimate as well: they are
+refused if the cheapest model in their chain would take the cost past a limit
+(an estimate of 1,000 input tokens plus `max_tokens` of output). An external
+activity has no such estimate, so the engine can only refuse it once a limit
+has been reached.
+
+### What Happens to the Rest of the Workflow
+
+A refused activity is a failed activity, and the workflow treats it as one:
+
+- Steps that depend on it are skipped, and so on down, unless a condition on
+  the dependency picks the failure.
+- Activities that do not depend on it are not affected: those already queued
+  or running carry on, and those that become ready are scheduled, if they are
+  not budgeted or their own budget allows it.
+- When nothing is left to run, the workflow ends as `failed`, because an
+  activity failed. If the activity that spent the last of the budget was the
+  workflow's last budgeted step, nothing is refused and the workflow
+  completes.
+
+### What a Budget Cannot Stop
+
+An activity that is already running is not interrupted, and one that is
+already queued is not withdrawn: the check is made when an activity is
+scheduled. The engine learns what an activity spent only when it reports, so a
+single activity can take a workflow past its limit, and so can several
+scheduled together. In a fan-out of ten budgeted steps, all ten were scheduled
+before any reported, so all ten run; the budget stops the budgeted steps after
+them. To bound one long activity, let its worker count as it goes.
 
 ### Post-Execution Tracking
 
@@ -91,7 +226,9 @@ After activity completion:
 5. Database trigger updates `workflows.total_cost_usd`
 
 Cost rows are written before the orchestrator schedules dependent activities,
-so the next budget check always sees the spend.
+so the next budget check always sees the spend. Each row's `budget_exceeded`
+says whether a budget had been reached once its cost was added, under either
+action.
 
 ### External Activity Usage Reporting
 
@@ -114,8 +251,43 @@ on completion or failure via the worker API:
   retry's budget check already counts it.
 
 All reported spend counts against activity and workflow budgets and appears in
-the cost endpoints alongside built-in LLM costs. See the
-[API Reference](api-reference.md) for the request format.
+the cost endpoints alongside built-in LLM costs. A workflow's budget stops an
+activity run by your own worker with nothing added to the activity (see
+[Which Activities a Budget Can Stop](#which-activities-a-budget-can-stop)).
+See the [API Reference](api-reference.md) for the request format.
+
+For example, with a worker for `custom` whose `spend` activity reports
+`cost_usd: 1.00`:
+
+```yaml
+name: over_budget
+settings:
+  budget:
+    limit: 0.01
+    action: abort
+activities:
+  - key: first
+    worker: custom
+    activity_name: spend
+  - key: second
+    worker: custom
+    activity_name: spend
+    depends_on: [first]
+  - key: third
+    worker: custom
+    activity_name: spend
+    depends_on: [second]
+```
+
+`first` runs and reports $1.00. `second` fails with
+`Budget exceeded before execution: workflow cost $1.00 has reached the workflow budget of $0.01`
+without being queued, `third` is skipped, and the workflow fails with $1.00
+recorded. Its cost rows are `first` ($1.00, `budget_exceeded: true`) and a
+zero-cost row for `second` with `budget_event: abort`.
+
+The budget used to gate only `llm_prompt` and `embedding`: all three steps
+ran and the workflow completed with $3.00 recorded
+([#62](https://github.com/kruxia/kruxiaflow/issues/62)).
 
 ### Model catalog must be seeded for budget enforcement to bite
 
@@ -199,8 +371,9 @@ activities:
 ```
 
 **Expected behavior**:
-- Single activity runs normally if cost < $1
-- Workflow fails with `BudgetExceeded` if cost > $1
+- The activity is refused before it runs if its estimated cost is over $1
+- Otherwise it runs, and the workflow completes: it was the last step, so
+  there is nothing left to stop, even if it spent more than estimated
 
 ---
 
@@ -283,7 +456,8 @@ activities:
 **Expected behavior**:
 - Three activities run sequentially
 - Running total tracked in `workflows.total_cost_usd`
-- If cumulative cost exceeds $2.00, workflow aborts
+- Once the cumulative cost reaches $2.00, the next LLM activity is refused,
+  the steps that depend on it are skipped, and the workflow fails
 
 ---
 
@@ -571,13 +745,23 @@ cost = (1000 × 3.00 / 1,000,000) + (500 × 15.00 / 1,000,000)
 **Symptom**: Workflow continues after exceeding budget
 
 **Causes**:
-1. `action: continue` instead of `abort`
-2. Budget check happens before execution (cost recorded after)
+1. `action: continue` instead of `abort`, on the workflow's budget or on the
+   activity's own (an activity's own action takes precedence for that activity)
+2. The cost that passed the limit came from an activity that was already
+   running: it is recorded when the activity reports, and the budget stops
+   what would follow
+3. The activity is not budgeted: it is a `std` activity other than
+   `llm_prompt` and `embedding` with no `settings.budget` (an empty `budget:`
+   key does not count)
+4. An external worker reports no cost (`cost_usd` or `usage`), so there is
+   nothing to compare with the limit
+5. The model is missing from the catalog, so its usage is recorded at cost 0
 
 **Solutions**:
 - Set `action: abort` for enforcement
-- Pre-execution check uses current cost, not estimated cost
-- Add buffer to budget limits
+- Add `settings.budget` to a `std` activity that a spent budget should stop
+- Report cost from your worker on `/complete` and `/fail`
+- Leave room below the limit for the activity that reaches it
 
 ---
 
