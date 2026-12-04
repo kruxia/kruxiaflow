@@ -50,7 +50,7 @@ fn wait(workflow_id: Uuid, key: &str, timeout_seconds: u64) -> NewSubscription {
         activity_key: key.to_string(),
         event_name: "go".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds,
+        timeout_seconds: Some(timeout_seconds),
         iteration: None,
     }
 }

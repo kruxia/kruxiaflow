@@ -206,7 +206,7 @@ activities:
     settings:
       wait_for_signal:
         event_name: approval
-        timeout_seconds: 604800   # then on_timeout: fail (default), continue or skip
+        timeout_seconds: 604800   # then on_timeout: fail (default), continue or skip; leave out for no timeout
 ```
 
 ```bash

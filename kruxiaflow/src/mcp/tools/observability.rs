@@ -64,7 +64,7 @@ pub struct GetWorkflowStatus {
 )]
 #[derive(Debug, serde::Deserialize, serde::Serialize, JsonSchema)]
 pub struct ListWorkflows {
-    /// Filter by status: created, running, completed, failed, paused
+    /// Filter by status: created, running, completed, failed, paused, cancelled
     pub status: Option<String>,
 
     /// Maximum number of workflows to return (default: 20)
@@ -280,7 +280,8 @@ pub async fn run_get_workflow_status(
 
     match svc.get_workflow(workflow_id).await {
         Ok(record) => {
-            let is_terminal = record.status == "completed" || record.status == "failed";
+            let is_terminal =
+                matches!(record.status.as_str(), "completed" | "failed" | "cancelled");
             let completed_at: serde_json::Value = if is_terminal {
                 serde_json::Value::String(record.updated_at.to_rfc3339())
             } else {
@@ -338,7 +339,7 @@ pub async fn run_list_workflows(
                 .iter()
                 .map(|r| {
                     let status_str = r.status.to_string();
-                    let is_terminal = status_str == "completed" || status_str == "failed";
+                    let is_terminal = r.status.is_terminal();
                     serde_json::json!({
                         "workflow_id": r.id.to_string(),
                         "definition_name": r.definition_name,
