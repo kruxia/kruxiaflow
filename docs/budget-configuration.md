@@ -353,6 +353,15 @@ activities:
 - If Haiku fails, try Sonnet (~$0.01)
 - Abort if total cost across retries exceeds $1.00
 
+**What moves to the next model**: a provider error (unreachable, unknown
+model, rate limit), a model skipped because its estimated cost would exceed
+the budget, and an empty reply (empty or whitespace-only `content`, such as a
+thinking model whose reasoning used up `max_tokens`). When every model fails
+this way, the activity fails and its `retry` settings apply. Fallback covers
+non-streaming steps; a `streaming: true` step uses the first model that
+starts a stream. The tokens of an attempt that failed or came back empty are
+not recorded as a cost row.
+
 ---
 
 ## Budget Status Monitoring

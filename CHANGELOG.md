@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Model fallback moves past an empty reply (#74).** `llm_prompt` tried the
+  next model in its list only when a provider returned an error; an empty
+  `content` counted as success and was passed downstream. An empty or
+  whitespace-only reply is now a failed attempt: the next model is tried, and
+  when every model fails the activity fails with "returned an empty reply"
+  and its retry settings apply. The common case is a thinking model whose
+  reasoning used up `max_tokens`. Streaming steps are unchanged. See
+  `docs/budget-configuration.md`, Example 5.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed

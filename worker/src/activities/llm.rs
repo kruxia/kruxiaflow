@@ -169,6 +169,21 @@ impl FallbackChain {
                     };
 
                     match provider.prompt(&request).await {
+                        Ok(response) if response.content.trim().is_empty() => {
+                            // An empty reply (e.g. a thinking model whose
+                            // reasoning used up max_tokens) is a failed
+                            // attempt: try the next model
+                            tracing::warn!(
+                                "Provider {}/{} returned an empty reply (finish_reason {:?}). Trying next provider...",
+                                provider_name,
+                                model_name,
+                                response.finish_reason
+                            );
+                            last_error = Some(LLMError::ProviderError(format!(
+                                "{}/{} returned an empty reply (finish_reason {:?})",
+                                provider_name, model_name, response.finish_reason
+                            )));
+                        }
                         Ok(response) => {
                             // Calculate actual cost if budget params provided
                             if let Some(budget) = budget_params {
@@ -2349,6 +2364,68 @@ mod tests {
     // ============================================================================
     // FallbackChain All-Providers-Fail Tests
     // ============================================================================
+
+    #[tokio::test]
+    #[serial]
+    async fn test_fallback_chain_moves_past_an_empty_reply() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        let reply = |text: &str| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "response": text, "done": true, "prompt_eval_count": 3, "eval_count": 2
+            }))
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_partial_json(json!({"model": "thinker"})))
+            .respond_with(reply("  \n"))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_partial_json(json!({"model": "plain"})))
+            .respond_with(reply("the answer"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        unsafe {
+            env::set_var("OLLAMA_BASE_URL", mock_server.uri());
+        }
+
+        let request = PromptRequest {
+            model: String::new(),
+            prompt: "Hello".to_string(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop_sequences: None,
+        };
+
+        let chain = FallbackChain {
+            provider_models: vec![
+                ("ollama".to_string(), "thinker".to_string()),
+                ("ollama".to_string(), "plain".to_string()),
+            ],
+        };
+        let response = chain.prompt(&request, None).await.unwrap();
+        assert_eq!(response.content, "the answer");
+        assert_eq!(response.model, "plain");
+
+        // Every model empty: the activity fails, naming the empty reply
+        let only_empty = FallbackChain {
+            provider_models: vec![("ollama".to_string(), "thinker".to_string())],
+        };
+        let err = only_empty.prompt(&request, None).await.unwrap_err();
+        assert!(err.to_string().contains("empty reply"), "{err}");
+
+        unsafe {
+            env::remove_var("OLLAMA_BASE_URL");
+        }
+    }
 
     #[tokio::test]
     #[serial]
