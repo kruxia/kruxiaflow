@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A provider-wide catalog price (#75).** A catalog model named `*` prices
+  every model of its provider that has no row of its own, and the shipped
+  catalog adds `ollama/*` at $0. A local Ollama model or Modelfile alias that
+  isn't listed now records its usage at $0 and has its budget enforced. Before
+  this it logged `Model not found`, recorded no cost row, and skipped the
+  budget check. A model's own row still wins. Pricing lookups
+  (`CostCalculator::get_pricing`, `batch_get_pricing`) fall back to the `*`
+  row; no schema change. See `docs/budget-configuration.md`.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed

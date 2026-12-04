@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::HashMap;
 
+/// Catalog model name that prices every model of its provider without a row
+/// of its own.
+pub const ANY_MODEL: &str = "*";
+
 pub struct CostCalculator {
     pool: PgPool,
 }
@@ -58,6 +62,34 @@ impl CostCalculator {
         ((char_estimate + word_estimate) / 2.0).ceil() as u32
     }
 
+    /// Pricing for one model: its own catalog row, or else its provider's
+    /// [`ANY_MODEL`] row (e.g. `ollama/*` prices every local model at 0).
+    pub async fn get_pricing(&self, provider: &str, model: &str) -> Result<Option<ModelPricing>> {
+        for name in [model, ANY_MODEL] {
+            let pricing = sqlx::query_as!(
+                ModelPricing,
+                r#"
+            SELECT
+                input_price_per_million,
+                output_price_per_million,
+                cached_input_price_per_million,
+                cache_write_price_per_million,
+                cache_storage_price_per_million_token_hours
+            FROM llm_models
+            WHERE provider = $1 AND name = $2
+            "#,
+                provider,
+                name
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            if pricing.is_some() || model == ANY_MODEL {
+                return Ok(pricing);
+            }
+        }
+        Ok(None)
+    }
+
     /// Estimate cost for LLM request before execution
     /// Returns estimated cost in USD
     ///
@@ -77,24 +109,10 @@ impl CostCalculator {
         max_tokens: u32,
     ) -> Result<Decimal> {
         // Fetch pricing from database
-        let pricing = sqlx::query_as!(
-            ModelPricing,
-            r#"
-            SELECT
-                input_price_per_million,
-                output_price_per_million,
-                cached_input_price_per_million,
-                cache_write_price_per_million,
-                cache_storage_price_per_million_token_hours
-            FROM llm_models
-            WHERE provider = $1 AND name = $2
-            "#,
-            provider,
-            model
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Model not found: {}/{}", provider, model))?;
+        let pricing = self
+            .get_pricing(provider, model)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Model not found: {}/{}", provider, model))?;
 
         // Estimate prompt tokens using provider-specific heuristics
         let prompt_tokens = Self::estimate_tokens(provider, prompt);
@@ -121,24 +139,10 @@ impl CostCalculator {
         cached_tokens: Option<u32>,
     ) -> Result<Decimal> {
         // Fetch pricing from database - only pricing fields
-        let pricing = sqlx::query_as!(
-            ModelPricing,
-            r#"
-            SELECT
-                input_price_per_million,
-                output_price_per_million,
-                cached_input_price_per_million,
-                cache_write_price_per_million,
-                cache_storage_price_per_million_token_hours
-            FROM llm_models
-            WHERE provider = $1 AND name = $2
-            "#,
-            provider,
-            model
-        )
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Model not found: {}/{}", provider, model))?;
+        let pricing = self
+            .get_pricing(provider, model)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Model not found: {}/{}", provider, model))?;
 
         Ok(Self::calculate_cost_from_pricing(
             &pricing,
@@ -151,9 +155,41 @@ impl CostCalculator {
     /// Batch calculate costs for multiple models
     /// Efficient for calculating costs across many activities at once
     /// Returns HashMap with keys in "provider/model" format for JSON serializability
+    ///
+    /// A model with no catalog row of its own is priced by its provider's
+    /// [`ANY_MODEL`] row when there is one, keyed by the model asked for.
     pub async fn batch_get_pricing(
         &self,
         models: &[(String, String)], // Vec of (provider, model)
+    ) -> Result<HashMap<String, ModelPricing>> {
+        let mut pricing_map = self.batch_get_exact_pricing(models).await?;
+
+        let unpriced: Vec<&(String, String)> = models
+            .iter()
+            .filter(|(p, m)| !pricing_map.contains_key(&format!("{}/{}", p, m)))
+            .collect();
+        if unpriced.is_empty() {
+            return Ok(pricing_map);
+        }
+        let any_model: Vec<(String, String)> = unpriced
+            .iter()
+            .map(|(p, _)| (p.clone(), ANY_MODEL.to_string()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let provider_pricing = self.batch_get_exact_pricing(&any_model).await?;
+        for (provider, model) in unpriced {
+            if let Some(pricing) = provider_pricing.get(&format!("{}/{}", provider, ANY_MODEL)) {
+                pricing_map.insert(format!("{}/{}", provider, model), pricing.clone());
+            }
+        }
+        Ok(pricing_map)
+    }
+
+    /// Catalog rows for exactly these (provider, model) pairs
+    async fn batch_get_exact_pricing(
+        &self,
+        models: &[(String, String)],
     ) -> Result<HashMap<String, ModelPricing>> {
         if models.is_empty() {
             return Ok(HashMap::new());
@@ -617,6 +653,53 @@ mod tests {
     // ============================================================================
     // Integration Tests (Require Database)
     // ============================================================================
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_any_model_row_prices_unlisted_models(pool: PgPool) {
+        sqlx::query("INSERT INTO llm_providers (name, display_name) VALUES ('selfhost', 'Self-hosted')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO llm_models (provider, name, display_name, input_price_per_million, output_price_per_million)
+             VALUES ('selfhost', '*', 'Any', 0, 0), ('selfhost', 'listed', 'Listed', 2, 4)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let calculator = CostCalculator::new(pool);
+
+        // A model's own row wins over the provider's "*" row
+        let cost = calculator
+            .calculate_llm_cost("selfhost", "listed", 1_000_000, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(cost, Decimal::from(2));
+        // An unlisted model is priced by the "*" row
+        let cost = calculator
+            .calculate_llm_cost("selfhost", "my-alias", 1_000_000, 1_000_000, None)
+            .await
+            .unwrap();
+        assert_eq!(cost, Decimal::ZERO);
+        // A provider without a "*" row still has no price
+        assert!(
+            calculator
+                .calculate_llm_cost("nonexistent", "model", 10, 10, None)
+                .await
+                .is_err()
+        );
+
+        let models = vec![
+            ("selfhost".to_string(), "listed".to_string()),
+            ("selfhost".to_string(), "my-alias".to_string()),
+            ("nonexistent".to_string(), "model".to_string()),
+        ];
+        let pricing = calculator.batch_get_pricing(&models).await.unwrap();
+        assert_eq!(pricing["selfhost/listed"].input_price_per_million, Decimal::from(2));
+        assert_eq!(pricing["selfhost/my-alias"].input_price_per_million, Decimal::ZERO);
+        assert!(!pricing.contains_key("nonexistent/model"));
+        assert!(!pricing.contains_key("selfhost/*"));
+    }
 
     #[sqlx::test(migrations = "../migrations")]
     async fn test_calculate_llm_cost_model_not_found(pool: PgPool) {

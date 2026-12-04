@@ -498,6 +498,14 @@ providers:
     supports_streaming: true
     requires_api_key: false
     models:
+      # Prices every Ollama model and local alias without a row of its own
+      - name: "*"
+        display_name: Any other Ollama model
+        input_price_per_million: 0.00
+        output_price_per_million: 0.00
+        supports_completion: true
+        supports_embeddings: true
+
       # Llama models
       - name: llama3.2:3b
         display_name: Llama 3.2 3B

@@ -121,7 +121,8 @@ the cost endpoints alongside built-in LLM costs. See the
 
 Pre- and post-execution cost calculations both query the `llm_models`
 table. **If the model your workflow references is not in that table,
-budget enforcement is silently skipped** — the orchestrator logs `Cost
+and its provider has no `*` row (see below), budget enforcement is
+silently skipped** — the orchestrator logs `Cost
 tracking failed: Model not found: <provider>/<name>` and the activity
 runs unconstrained. This is a fail-open behavior so a missing-pricing
 row doesn't break legitimate workflows, but it means a budget cap on
@@ -139,6 +140,22 @@ The file format is documented in the example
 Models can also be inserted/updated directly into `llm_models` and
 `llm_providers` tables; the orchestrator reads them on every cost
 calculation, so changes apply immediately without a restart.
+
+**A provider-wide price.** A model named `*` prices every model of its
+provider that has no row of its own. The shipped catalog has `ollama/*` at 0,
+so any local Ollama model or Modelfile alias records its usage at $0 and its
+budget is enforced, without a row per model. A model's own row always wins
+over `*`. To price a self-hosted provider of your own the same way:
+
+```yaml
+- name: "*"
+  display_name: Any other model
+  input_price_per_million: 0.00
+  output_price_per_million: 0.00
+```
+
+The `*` row also appears in the catalog's model listing
+(`POST /api/v1/llm/models/search`) under that name.
 
 When using model aliases like `claude-sonnet-4-5` (Anthropic's
 unversioned alias that points to the latest dated release), seed
