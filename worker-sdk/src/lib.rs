@@ -70,12 +70,18 @@
 //! an explicit `cost_usd`. Failures spend money too: attach usage to
 //! [`ActivityError`] so failed attempts are budget-counted.
 //!
-//! The engine enforces budgets on what has been reported. Once a workflow's
-//! recorded cost reaches its budget (or an activity's reaches its own) and
-//! the budget's action is `abort`, no further activity is scheduled and a
-//! retry is withdrawn. An activity that is already running is not
-//! interrupted: the engine learns its cost when it reports, so a worker that
-//! must stop part-way through a long activity counts its own spend.
+//! The engine enforces budgets on what has been reported. A workflow's
+//! budget needs nothing on your activities: once the workflow's recorded
+//! cost reaches it (or an activity's reaches a limit of its own) and the
+//! budget's action is `abort`, the activities that may spend are no longer
+//! scheduled and their retries are withdrawn. Those are the built-in LLM
+//! activities and every activity run by a worker other than `std`, yours
+//! included; the `std` worker's other activities are not affected. A step of
+//! your worker that spends nothing and must run whatever has been spent
+//! takes `settings: {budget: {action: continue}}` in the definition. An
+//! activity that is already running is not interrupted: the engine learns
+//! its cost when it reports, so a worker that must stop part-way through a
+//! long activity counts its own spend.
 //!
 //! # Failure semantics
 //!

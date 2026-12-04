@@ -218,20 +218,21 @@ Mistakes in the setting are refused when the workflow is deployed, with a
 
 - The step's status is `waiting` and the workflow's is `running`. The step's
   `started_at` is when the wait began.
-- Nothing is queued: no worker is busy, and nothing is spent. A step whose
-  budget is already reached when it would begin to wait fails instead of
-  waiting; otherwise the budget is checked when the wait ends, against what
-  has been spent by then.
+- Nothing is queued: no worker is busy, and nothing is spent. A budgeted
+  step (an LLM activity, one run by a worker other than `std`, or one with
+  `settings.budget`) whose budget is already reached when it would begin to
+  wait fails instead of waiting; otherwise its budget is checked when the
+  wait ends, against what has been spent by then. A step that is not
+  budgeted waits and runs whatever has been spent.
 - The wait is a row in PostgreSQL, so it survives restarts, with or without a
   timeout. Stop and start `kruxiaflow serve` (and any worker), send the
   signal, and the workflow carries on. A timeout that passes while the server
   is down takes effect once it is back.
 - A workflow-level `settings.timeout`, if the definition sets one, still
   applies while a step waits.
-- If the workflow ends while a step is still waiting (it is cancelled, its
-  `settings.timeout` passes, or its budget is reached), the wait is closed. A
-  signal sent afterwards gets `"signaled": false` with the reason
-  `workflow_ended`.
+- If the workflow ends while a step is still waiting (it is cancelled, or
+  its `settings.timeout` passes), the wait is closed. A signal sent
+  afterwards gets `"signaled": false` with the reason `workflow_ended`.
 
 ### Finding waiting workflows
 
@@ -539,8 +540,8 @@ loop the step waits again in every round.
   `"on_timeout": null`.
 - The workflow stays `running` for as long as the step waits. Nothing but the
   signal ends the wait itself; the workflow around it can still end, and then
-  the wait is closed: by its own `settings.timeout`, because its budget is
-  reached, or because it is cancelled.
+  the wait is closed: by its own `settings.timeout`, or because it is
+  cancelled.
 
 To give up a wait that nobody will answer, cancel its workflow:
 
@@ -652,7 +653,7 @@ the step waits once per round, when the round reaches it.
   [Timeouts](#timeouts)).
 - **A wait with no timeout keeps its workflow `running`** until it is
   signaled, or until the workflow is cancelled or its own `settings.timeout`
-  or budget ends it (see [Waits with no timeout](#waits-with-no-timeout)).
+  ends it (see [Waits with no timeout](#waits-with-no-timeout)).
 - **One step, one event name.** A step waits for a single `event_name`, and
   the REST endpoint signals one step at a time (`activity_key` is required).
 

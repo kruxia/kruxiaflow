@@ -187,7 +187,7 @@ impl WorkflowService {
                 .settings
                 .as_ref()
                 .and_then(|s| s.budget.as_ref())
-                .map(|b| b.limit)
+                .and_then(|b| b.limit)
         });
 
         // The definition's settings.timeout (seconds) fixes the workflow's

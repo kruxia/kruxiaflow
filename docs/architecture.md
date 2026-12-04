@@ -365,11 +365,20 @@ on both `/complete` and `/fail`. Workflow-level budgets
 `workflows.budget_limit_usd` at submission and enforced by the same
 scheduling-time budget check as activity-level budgets.
 
-**Budget enforcement** applies to every activity, whichever worker runs it
-(#62). It compares cost already recorded with the limits, so it needs no
-estimate of what an activity will spend:
+**Budget enforcement** applies to **budgeted activities**, the ones that may
+spend (`is_budgeted`, #62): `llm_prompt` and `embedding`, every activity run
+by a worker other than `std`, and any activity whose definition has
+`settings.budget`. A workflow's budget alone therefore stops an external
+worker's activities: such a worker can report a cost for anything it runs,
+and the engine cannot tell in advance whether it will. The `std` worker's
+other activities cost nothing, are not budgeted and are never refused for
+budget. `settings.budget` adjusts this per activity and needs no limit of its
+own: `budget: {}` makes a `std` activity budgeted, spending from the
+workflow's budget, and `budget: {action: continue}` exempts an external
+activity that spends nothing. Enforcement compares cost already recorded with
+the limits, so it needs no estimate of what an activity will spend:
 
-- **Before an activity is scheduled**, and before a retry of it runs
+- **Before a budgeted activity is scheduled**, and before a retry of it runs
   (`budget_refusal`): if the workflow's recorded cost has reached the
   workflow's limit, or the activity's own recorded cost (all attempts and
   loop rounds) has reached its `settings.budget.limit`, and the action is
@@ -377,37 +386,55 @@ estimate of what an activity will spend:
   `Budget exceeded before execution: ...`, a zero-cost `activity_costs` row
   with `budget_event = 'abort'` records the refusal, and a retry the queue
   had already requeued is withdrawn with `ActivityQueue::cancel_pending`.
-  The action is the activity's own `settings.budget.action`, else the
-  workflow's, else `abort`, so a limit given only at submission is enforced.
   The check comes before the activity takes a held signal or opens a signal
-  wait, and again when its wait ends.
-  `llm_prompt` and `embedding` are checked on an estimate of their own cost
-  as well, as before.
-- **When cost is recorded** from a completion or a failure: each
+  wait, and again when its wait ends. `llm_prompt` and `embedding` are
+  checked on an estimate of their own cost as well, as before.
+- **The rest of the workflow is not touched.** A refused activity is a failed
+  activity: its dependents are skipped by the ordinary dependency evaluation
+  (unless a condition picks the failure), activities that do not depend on it
+  are scheduled and run as usual, and the workflow ends as failed when
+  nothing is left. Spending a budget does not fail the workflow, withdraw
+  queued work or close waits.
+- **The action** is the one the activity's own budget states, else the
+  workflow's, else `abort`, so a limit given only at submission is enforced.
+  A budget with a limit always states one: `BudgetSettings` is deserialized
+  through `budget_fields::BudgetSettings`, which fills in `abort` when a
+  limit is given without an action, as it was always stored. A budget
+  without a limit keeps "not stated", so a bare marker follows the
+  workflow's action.
+- **When cost is recorded** from a completion or a failure, each
   `activity_costs` row's `budget_exceeded` says whether a budget was reached
-  once its cost was added. If the workflow's cost has reached its limit, its
-  action is `abort`, and work is still outstanding after the pass has
-  refused what became ready (activities queued, running or waiting for a
-  signal, or steps behind them), the orchestrator publishes `WorkflowFailed`
-  with `error_code: BUDGET_EXCEEDED`. Processing that event withdraws the
-  queue rows no worker has claimed and closes open signal waits. If the
-  completion was the workflow's last, the workflow completes.
+  once its cost was added, under either action.
 - **A limit is reached** when the recorded cost equals or passes it. An
-  activity that is already running is not stopped: the engine learns what it
-  spent when it reports, so one activity can take a workflow past its limit.
+  activity that is already queued or running is not stopped: the check is
+  made at scheduling, and the engine learns what an activity spent when it
+  reports, so activities scheduled together can take a workflow past its
+  limit.
 
 The workflow's limit and recorded cost (`workflows.budget_limit_usd` and
 `total_cost_usd`, which a trigger keeps equal to the sum of the workflow's
 `activity_costs`) are read with the workflow's state in one query
 (`load_materialized_state_and_budget`), and the orchestrator adds what it
-records during a pass. A workflow without budgets therefore pays nothing for
-the check, and only an activity with a budget of its own costs a query.
+records during a pass. The check therefore costs nothing for an activity that
+is not budgeted, and a query only for one with a limit of its own.
 
 **Why**: the only budget check ran for `llm_prompt` and `embedding`, because
 it was built on a price estimate. An external worker's cost was recorded and
 counted in the workflow's total, but nothing compared it with a limit: a
 workflow of external activities ran to completion however far over budget it
-was, and its cost rows said `budget_exceeded = false` as a constant.
+was, and its cost rows said `budget_exceeded = false` as a constant. A first
+version of the fix refused every activity once the workflow's budget was
+spent, and failed the workflow outright if work was outstanding. That stopped
+steps that spend nothing (posting a result, recording a decision, cleaning
+up), and steps on branches that had nothing to do with the spending. A budget
+is about the activities that spend it, so only they are refused, and the
+dependency graph decides what follows. Which activities spend is decided by
+worker, not by a marker on each activity: a second version refused only
+activities that declared `settings.budget`, which left a workflow budget
+unable to stop an external worker's activities by itself, the case #62 was
+filed for. The `std` worker's activities are the only ones the engine knows
+to be free, so every other worker's are treated as spending unless the
+definition exempts them.
 
 **Architecture Decision: Built-in Worker Uses API Server**
 
@@ -2125,7 +2152,7 @@ sequenceDiagram
   left to report. A running activity that never reports is failed, not
   reset, when its timeout passes: `reclaim_stale_activities` does not requeue
   an activity whose workflow is completed, failed or cancelled. Both hold for
-  a workflow failed from outside (its timeout, its budget) as well.
+  a workflow failed from outside (its timeout) as well.
 - **`unique_key`** is released by a cancelled workflow as by a failed one
   (the partial unique index excludes both).
 
@@ -3856,7 +3883,7 @@ activities:
 **Activity Settings**:
 - `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`)
 - `timeout_seconds`: Activity execution timeout
-- `budget`: Cost limit for the activity, whichever worker runs it (`limit`, `action: abort`)
+- `budget`: A limit of the activity's own (`limit`, `action`); without a limit, makes a `std` activity budgeted (`{}`) or exempts another worker's (`action: continue`)
 - `delay`: Delayed execution for rate limiting (e.g., `"5s"`)
 - `scheduled_for`: Absolute scheduling timestamp
 - `delay` and `scheduled_for` apply each time the orchestrator schedules the activity: its first run and every later round of a loop. A retry is rescheduled by the queue with the retry backoff instead

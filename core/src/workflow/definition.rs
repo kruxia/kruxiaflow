@@ -1059,15 +1059,73 @@ pub enum BackoffStrategy {
     Fixed,
 }
 
-/// Budget configuration for activity
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Budget configuration, for a workflow or for one activity.
+///
+/// A workflow's budget alone stops the activities that may spend: the
+/// built-in LLM activities and every activity run by a worker other than
+/// `std`. They are *budgeted* and are not scheduled once a budget is spent.
+/// The `std` worker's other activities cost nothing and are never refused for
+/// budget.
+///
+/// On an activity, `settings.budget` changes that for the one activity. It
+/// need not have a limit of its own: on a `std` activity, `budget: {}` or
+/// `budget: {action: abort}` makes it budgeted, spending from the workflow's
+/// budget; on another worker's activity that spends nothing,
+/// `budget: {action: continue}` exempts it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(from = "budget_fields::BudgetSettings")]
 pub struct BudgetSettings {
-    /// Budget limit in USD
-    pub limit: Decimal,
+    /// Budget limit in USD. `None` on an activity: no limit of its own, only
+    /// the workflow's. `None` on a workflow: the limit comes with the
+    /// submission, if at all
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Decimal>,
 
-    /// Action when budget exceeded
-    #[serde(default)]
-    pub action: BudgetAction,
+    /// Action when the budget is reached. A budget with a limit always has
+    /// one (`abort` unless the definition says otherwise). One without a
+    /// limit has one only if the definition states it; otherwise the
+    /// workflow's action applies (see [`BudgetSettings::action_or`])
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<BudgetAction>,
+}
+
+impl BudgetSettings {
+    /// This budget's action, or `inherited` if it states none
+    pub fn action_or(&self, inherited: BudgetAction) -> BudgetAction {
+        self.action.clone().unwrap_or(inherited)
+    }
+}
+
+/// [`BudgetSettings`] as a definition writes it.
+mod budget_fields {
+    use super::BudgetAction;
+    use rust_decimal::Decimal;
+    use serde::Deserialize;
+
+    /// Named as the settings are, in a module of its own, because serde's
+    /// errors name the struct they expected.
+    #[derive(Deserialize)]
+    pub(super) struct BudgetSettings {
+        #[serde(default)]
+        pub(super) limit: Option<Decimal>,
+
+        #[serde(default)]
+        pub(super) action: Option<BudgetAction>,
+    }
+}
+
+impl From<budget_fields::BudgetSettings> for BudgetSettings {
+    fn from(fields: budget_fields::BudgetSettings) -> Self {
+        Self {
+            // A budget with a limit defaults to `abort`, and is stored with
+            // it, as it always has been. One without a limit keeps "not
+            // stated", so that it follows the workflow's action.
+            action: fields
+                .action
+                .or_else(|| fields.limit.map(|_| BudgetAction::Abort)),
+            limit: fields.limit,
+        }
+    }
 }
 
 /// Action to take when budget is exceeded
@@ -3337,8 +3395,8 @@ activities:
     fn test_budget_settings_serde() {
         let json = r#"{"limit":"10.00","action":"continue"}"#;
         let settings: BudgetSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.limit, Decimal::new(1000, 2));
-        assert_eq!(settings.action, BudgetAction::Continue);
+        assert_eq!(settings.limit, Some(Decimal::new(1000, 2)));
+        assert_eq!(settings.action, Some(BudgetAction::Continue));
     }
 
     // ========================================================================

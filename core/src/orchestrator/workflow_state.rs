@@ -554,7 +554,7 @@ pub fn apply_event_to_state(state: &mut WorkflowState, event: &WorkflowEvent) ->
         }
         WorkflowEventType::WorkflowFailed => {
             // A cancelled workflow stays cancelled: a failure from outside
-            // (its timeout, its budget) that was already on its way when the
+            // (its timeout) that was already on its way when the
             // cancel was processed does not turn it into a failed one
             if state.status == WorkflowStatus::Cancelled {
                 return Ok(());

@@ -839,9 +839,9 @@ async fn handle_activity_failed(
     // events pass the duplicate guard.
     activity_state.status = WorkflowActivityStatus::Pending;
 
-    // Budget gate: a retry must not run once the cost recorded so far (this
-    // failed attempt's included) has reached a budget, whatever worker runs
-    // the activity (#62).
+    // Budget gate: a retry of a budgeted activity must not run once the cost
+    // recorded so far (this failed attempt's included) has reached a budget,
+    // whatever worker runs the activity (#62).
     if let Some(refusal) = budget_refusal(
         pool,
         state.workflow_id,
@@ -1169,8 +1169,10 @@ async fn retry_in_ended_workflow(
 /// ### Phase 9: Activity Scheduling
 /// **Purpose**: Enqueue ready activities for worker execution
 ///
-/// #### 9a. Budget Gate (Every Activity)
-/// For each ready activity, whichever worker runs it (#62):
+/// #### 9a. Budget Gate (Budgeted Activities)
+/// For each ready activity that is budgeted (#62): a built-in LLM activity,
+/// one run by a worker other than `std`, or one whose definition has
+/// `settings.budget`
 /// 1. Compare cost already recorded with the limits: the workflow's cost with
 ///    the workflow's limit, the activity's own cost with its own limit
 /// 2. If a limit is reached and the action is `abort`:
@@ -1318,9 +1320,8 @@ async fn retry_in_ended_workflow(
 /// **Budget Exceeded**:
 /// - Activity marked as Failed
 /// - Workflow can continue if other paths exist
-/// - A pass that records cost taking the workflow to its budget (action
-///   `abort`) fails the workflow if work is still outstanding once it has
-///   scheduled what it may: `WorkflowFailed` with `BUDGET_EXCEEDED`
+/// - Only budgeted activities are refused; the `std` worker's free
+///   activities, and steps that do not depend on a refused one, still run
 ///
 /// **Cost Recording Failures**:
 /// - Logged but don't fail workflow (non-critical)
@@ -1483,10 +1484,6 @@ pub async fn process_workflow_event(
         }
     };
 
-    // Set when this pass records cost that takes the workflow to its budget:
-    // if work is still outstanding once the pass has scheduled what it may,
-    // the workflow is failed (#62)
-    let mut budget_stop: Option<String> = None;
     tracing::trace!(
         "Workflow state loaded in {:?} for workflow {}",
         state_start.elapsed(),
@@ -1558,9 +1555,6 @@ pub async fn process_workflow_event(
                         activity_state.add_cost(total);
                     }
                     workflow_budget.recorded_cost += totals.recorded();
-                    if totals.recorded() > Decimal::ZERO {
-                        budget_stop = workflow_budget_stop(&definition, &workflow_budget);
-                    }
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1788,9 +1782,6 @@ pub async fn process_workflow_event(
                         activity_state.add_cost(totals.computed);
                     }
                     workflow_budget.recorded_cost += totals.recorded();
-                    if totals.recorded() > Decimal::ZERO {
-                        budget_stop = workflow_budget_stop(&definition, &workflow_budget);
-                    }
                 }
                 Err(e) => {
                     tracing::error!(
@@ -2063,13 +2054,17 @@ pub async fn process_workflow_event(
                         None
                     };
 
-                    // Budget gate, for every activity whatever worker runs it
-                    // (#62): nothing is scheduled once the cost recorded so far
-                    // has reached a budget whose action is `abort`. The activity
+                    // Budget gate, for a budgeted activity (an LLM built-in,
+                    // one on a worker other than `std`, or one that declares a
+                    // budget; #62): it is not scheduled once the cost recorded so
+                    // far has reached a budget whose action is `abort`. It
                     // fails without running, as an LLM activity refused on its
-                    // estimate does below. Before anything else: a refused
-                    // activity takes no held signal and opens no wait, and one
-                    // whose wait has just ended is checked here as it runs.
+                    // estimate does below, and its dependents are skipped the
+                    // usual way; activities that do not depend on it, and
+                    // activities that are not budgeted, are not affected.
+                    // Before anything else: a refused activity takes no held
+                    // signal and opens no wait, and one whose wait has just
+                    // ended is checked here as it runs.
                     if let Some(refusal) = budget_refusal(
                         &config.pool,
                         event.workflow_id,
@@ -2612,38 +2607,6 @@ pub async fn process_workflow_event(
         );
     }
 
-    // 6.5. Budget stop (#62). This pass recorded cost that took the workflow
-    // to its budget, and the budget's action is `abort`. Step 5 has already
-    // refused every activity that became ready. If work is still outstanding
-    // (queued, running, waiting for a signal, or behind one of those), the
-    // workflow fails now instead of when that work ends: processing the
-    // WorkflowFailed event withdraws the queue rows no worker has claimed and
-    // closes open waits. An activity already running cannot be stopped; what
-    // it reports is still recorded.
-    if let Some(reason) = budget_stop
-        && !is_workflow_complete(&state)
-        && !state.status.is_terminal()
-    {
-        tracing::warn!(
-            workflow_id = %event.workflow_id,
-            workflow_name = %state.definition_name,
-            reason = %reason,
-            "Failing workflow: budget reached with work outstanding"
-        );
-        event_source
-            .publish(NewWorkflowEvent {
-                workflow_id: event.workflow_id,
-                event_type: WorkflowEventType::WorkflowFailed,
-                activity_key: None,
-                payload: json!({
-                    "reason": reason,
-                    "error_code": "BUDGET_EXCEEDED",
-                }),
-                iteration: None,
-            })
-            .await?;
-    }
-
     // 7. Save updated materialized state back to workflows table
     let save_start = std::time::Instant::now();
     let save_span = profile_span!("save_workflow_state");
@@ -2680,31 +2643,60 @@ pub async fn process_workflow_event(
     Ok(())
 }
 
-/// What an exhausted budget does to an activity: its own
-/// `settings.budget.action` if it has one, otherwise the workflow's, otherwise
-/// the default (`abort`), which is also what a limit given only at submission
-/// gets.
+/// The worker that runs the engine's own activities. Apart from the LLM
+/// activities, nothing it runs costs anything.
+const STD_WORKER: &str = "std";
+
+/// Whether a budget can stop an activity from running. An activity is
+/// *budgeted* when it may spend:
+///
+/// - it is a built-in LLM activity (`llm_prompt`, `embedding`);
+/// - it is run by a worker other than `std`. Such a worker can report a cost
+///   for anything it runs, and the engine cannot tell in advance whether it
+///   will, so a workflow's budget alone is enough to stop it (#62);
+/// - or its definition declares a budget (`settings.budget`, with or without
+///   a limit of its own), which is how a `std` activity is made budgeted.
+///
+/// The `std` worker's other activities cost nothing, so they are not
+/// budgeted and are never refused for budget, whatever has been spent: a
+/// spent budget stops the activities that could spend more, and the steps
+/// that depend on them, not the rest of the workflow. An activity on another
+/// worker that spends nothing is exempted with `budget: {action: continue}`
+/// (see [`effective_budget_action`]).
+fn is_budgeted(activity_def: &crate::workflow::ActivityDefinition) -> bool {
+    matches!(
+        activity_def.activity_name.as_deref(),
+        Some("llm_prompt") | Some("embedding")
+    ) || activity_def.worker != STD_WORKER
+        || activity_def
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.budget.is_some())
+}
+
+/// What a spent budget does to a budgeted activity: the action its own
+/// `settings.budget` states, otherwise the workflow's, otherwise the default
+/// (`abort`), which is also what a limit given only at submission gets. A
+/// budget with a limit always states one (`abort` by default); one without a
+/// limit follows the workflow unless it says otherwise.
 fn effective_budget_action(
     activity_def: &crate::workflow::ActivityDefinition,
     workflow_def: &crate::workflow::WorkflowDefinition,
 ) -> BudgetAction {
-    activity_def
+    let workflow_action = workflow_def
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| b.action.clone())
-        .unwrap_or_else(|| workflow_budget_action(workflow_def))
-}
-
-/// The workflow-level budget action: the definition's
-/// `settings.budget.action`, or the default (`abort`).
-fn workflow_budget_action(workflow_def: &crate::workflow::WorkflowDefinition) -> BudgetAction {
-    workflow_def
+        .and_then(|b| b.action.clone())
+        .unwrap_or_default();
+    match activity_def
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| b.action.clone())
-        .unwrap_or_default()
+    {
+        Some(budget) => budget.action_or(workflow_action),
+        None => workflow_action,
+    }
 }
 
 /// Why an activity may not be scheduled: the cost already recorded has
@@ -2717,20 +2709,20 @@ struct BudgetRefusal {
     workflow_limit: Option<Decimal>,
 }
 
-/// The budget gate every activity passes before it is scheduled, and before
-/// a retry of it runs (#62).
+/// The budget gate a budgeted activity passes before it is scheduled, and
+/// before a retry of it runs (#62). An activity that is not budgeted (see
+/// [`is_budgeted`]) is never refused here.
 ///
 /// It compares cost already recorded with the limits: the workflow's cost with
 /// the workflow's limit, and the activity's own cost (all attempts and loop
-/// rounds) with its `settings.budget.limit`. A limit is reached when the cost
-/// equals or passes it. It needs no estimate of what the activity will spend,
-/// so it holds for an activity run by any worker; `llm_prompt` and `embedding`
-/// are checked on an estimate as well, in
+/// rounds) with its `settings.budget.limit`, if it has one. A limit is reached
+/// when the cost equals or passes it. It needs no estimate of what the
+/// activity will spend, so it holds for an activity run by any worker;
+/// `llm_prompt` and `embedding` are checked on an estimate as well, in
 /// [`enrich_llm_activity_params_w_budget`].
 ///
-/// The workflow's figures come with its state (`workflow_budget`), so a
-/// workflow without budgets pays nothing here, and only an activity with a
-/// budget of its own costs a query.
+/// The workflow's figures come with its state (`workflow_budget`), so this
+/// costs no query unless the activity has a limit of its own.
 async fn budget_refusal(
     pool: &sqlx::PgPool,
     workflow_id: uuid::Uuid,
@@ -2742,8 +2734,11 @@ async fn budget_refusal(
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| b.limit);
+        .and_then(|b| b.limit);
 
+    if !is_budgeted(activity_def) {
+        return Ok(None);
+    }
     if activity_limit.is_none() && workflow_budget.limit.is_none() {
         return Ok(None);
     }
@@ -2841,25 +2836,6 @@ fn usd(amount: Decimal) -> String {
     }
 }
 
-/// Whether the workflow must stop: its recorded cost has reached its budget,
-/// and the budget's action is `abort`. Returns the reason the workflow fails
-/// with.
-fn workflow_budget_stop(
-    workflow_def: &crate::workflow::WorkflowDefinition,
-    workflow_budget: &WorkflowBudget,
-) -> Option<String> {
-    if workflow_budget_action(workflow_def) != BudgetAction::Abort {
-        return None;
-    }
-    workflow_budget.reached().map(|limit| {
-        format!(
-            "Budget exceeded: workflow cost {} has reached the workflow budget of {}",
-            usd(workflow_budget.recorded_cost),
-            usd(limit)
-        )
-    })
-}
-
 /// Enrich LLM activity parameters with budget information before scheduling
 /// Returns enriched parameters and whether to proceed with scheduling
 #[allow(clippy::too_many_arguments)]
@@ -2924,7 +2900,7 @@ async fn enrich_llm_activity_params_w_budget(
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| b.limit);
+        .and_then(|b| b.limit);
 
     // Workflow-level budget limit, persisted at submission from the
     // definition's settings.budget.limit
@@ -3182,7 +3158,8 @@ async fn record_llm_activity_cost(
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| match b.action {
+        .and_then(|b| b.action.as_ref())
+        .map(|action| match action {
             BudgetAction::Abort => "abort",
             BudgetAction::Continue => "continue",
         });
@@ -3285,7 +3262,7 @@ impl BudgetedSpend {
             .settings
             .as_ref()
             .and_then(|s| s.budget.as_ref())
-            .map(|b| b.limit);
+            .and_then(|b| b.limit);
         let activity_cost = if activity_limit.is_some() {
             sqlx::query_scalar!(
                 "SELECT get_activity_cost($1, $2)",
@@ -3414,7 +3391,8 @@ async fn record_reported_activity_cost(
         .settings
         .as_ref()
         .and_then(|s| s.budget.as_ref())
-        .map(|b| match b.action {
+        .and_then(|b| b.action.as_ref())
+        .map(|action| match action {
             BudgetAction::Abort => "abort".to_string(),
             BudgetAction::Continue => "continue".to_string(),
         });

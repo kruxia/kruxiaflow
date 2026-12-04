@@ -364,11 +364,12 @@ impl GetWorkflowAuthoringGuide {
                     "example": "settings:\n  timeout_seconds: 300  # 5 minutes"
                 },
                 "budget": {
-                    "description": "Per-activity cost cap (useful for LLM activities)",
+                    "description": "A cost cap of the activity's own, and control over whether a budget stops it. Once a budget is spent (the workflow's, or the activity's own), a budgeted activity is not run: it fails, and the steps that depend on it are skipped. llm_prompt, embedding and every activity run by a worker other than std are budgeted with nothing added, so a workflow budget alone stops them. The std worker's other activities are never stopped by a budget unless they have settings.budget. An activity on another worker that spends nothing is exempted with action: continue",
                     "fields": {
-                        "limit": "Maximum spend in USD (field name is 'limit', not 'limit_usd')",
-                        "action": "abort (default: stop when the limit is reached) or continue (log a warning and go on)"
+                        "limit": "Optional. Maximum spend in USD for this activity, over all its attempts and loop rounds (field name is 'limit', not 'limit_usd'). Leave it out to spend from the workflow's budget only",
+                        "action": "abort (stop when a limit is reached) or continue (record it and go on). Defaults to abort with a limit; without one, to the workflow's action"
                     },
+                    "no_limit_example": "settings:\n  budget:\n    action: continue  # a step of your own worker that spends nothing: runs whatever has been spent",
                     "example": "settings:\n  budget:\n    limit: 0.50\n    action: abort"
                 },
                 "scheduling": {

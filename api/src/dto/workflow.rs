@@ -437,15 +437,25 @@ impl From<OnTimeout> for kruxiaflow_core::workflow::OnTimeout {
     }
 }
 
-/// Budget configuration for activities
+/// Budget configuration, for a workflow or for one activity
+///
+/// A workflow's budget stops the activities that may spend once it is
+/// spent: `llm_prompt`, `embedding`, and every activity run by a worker other
+/// than `std`. On an activity, `settings.budget` gives a limit of its own,
+/// makes a `std` activity budgeted (`{}`), or exempts another worker's
+/// activity that spends nothing (`{"action": "continue"}`); `limit` is
+/// optional there.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BudgetSettings {
-    /// Budget limit in USD
-    pub limit: Decimal,
+    /// Budget limit in USD. Absent on an activity that spends from the
+    /// workflow's budget and has no limit of its own
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Decimal>,
 
-    /// Action when budget exceeded
-    #[serde(default)]
-    pub action: BudgetAction,
+    /// Action when the budget is reached. With a limit, `abort` unless
+    /// stated. Without one, absent unless stated: the workflow's action applies
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<BudgetAction>,
 }
 
 /// Action to take when budget is exceeded
@@ -464,7 +474,7 @@ impl From<kruxiaflow_core::workflow::BudgetSettings> for BudgetSettings {
     fn from(settings: kruxiaflow_core::workflow::BudgetSettings) -> Self {
         Self {
             limit: settings.limit,
-            action: settings.action.into(),
+            action: settings.action.map(Into::into),
         }
     }
 }
@@ -473,7 +483,7 @@ impl From<BudgetSettings> for kruxiaflow_core::workflow::BudgetSettings {
     fn from(settings: BudgetSettings) -> Self {
         Self {
             limit: settings.limit,
-            action: settings.action.into(),
+            action: settings.action.map(Into::into),
         }
     }
 }
@@ -881,8 +891,8 @@ mod tests {
     #[test]
     fn test_budget_settings_roundtrip() {
         let api = BudgetSettings {
-            limit: Decimal::from_str("10.50").unwrap(),
-            action: BudgetAction::Continue,
+            limit: Some(Decimal::from_str("10.50").unwrap()),
+            action: Some(BudgetAction::Continue),
         };
         let core: kruxiaflow_core::workflow::BudgetSettings = api.clone().into();
         let back: BudgetSettings = core.into();
@@ -1058,8 +1068,8 @@ mod tests {
                 max_seconds: 60,
             }),
             budget: Some(BudgetSettings {
-                limit: Decimal::from_str("50.00").unwrap(),
-                action: BudgetAction::Continue,
+                limit: Some(Decimal::from_str("50.00").unwrap()),
+                action: Some(BudgetAction::Continue),
             }),
             cache: true,
             cache_ttl: Some(600),

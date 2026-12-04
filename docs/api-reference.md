@@ -1110,8 +1110,10 @@ Content-Type: application/json
   (e.g., a paid non-LLM API) — never repeat entry costs here.
 - `usage` - Optional, one entry per LLM call made inside the activity. Each
   entry becomes an `activity_costs` row that counts against budgets. Once the
-  recorded cost reaches a budget whose action is `abort`, no further activity
-  is scheduled (see [Budget Configuration](budget-configuration.md#budget-enforcement-behavior)).
+  recorded cost reaches a budget whose action is `abort`, budgeted activities
+  (LLM activities, activities run by a worker other than `std`, and those
+  with `settings.budget`) are no longer scheduled
+  (see [Budget Configuration](budget-configuration.md#budget-enforcement-behavior)).
   Per entry:
   - `provider`, `model` - Required, matched against the `llm_models` catalog
   - `input_tokens` - Prompt tokens, including cache reads
@@ -1174,8 +1176,9 @@ Content-Type: application/json
 - `cost_usd`, `usage` - Optional, same semantics as on completion. A failed
   attempt that made LLM calls still spent the money; it is recorded under the
   failing attempt number **before** any retry is scheduled, so the retry's
-  budget check already sees the spend: if it reaches a budget whose action is
-  `abort`, the retry is withdrawn and the activity fails.
+  budget check already sees the spend: if the activity is budgeted and the
+  spend reaches a budget whose action is `abort`, the retry is withdrawn and
+  the activity fails.
 
 **Response** (200 OK):
 ```json

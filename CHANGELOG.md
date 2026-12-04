@@ -58,11 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A step whose budget is already reached fails instead of starting to
-  wait for a signal.** The budget was checked only when the wait ended.
+- **A budgeted step whose budget is already reached fails instead of
+  starting to wait for a signal.** The budget was checked only when the wait
+  ended.
 - **A workflow that ends closes the signal waits it still has open.** A wait
-  left open by a workflow that failed around it (its `settings.timeout`, or
-  its budget) stayed until it timed out, and a signal sent meanwhile was
+  left open by a workflow that failed around it (its `settings.timeout`)
+  stayed until it timed out, and a signal sent meanwhile was
   answered `"signaled": true` although nothing could run. The wait is now
   removed when the workflow completes or fails, and the signal is refused
   with `workflow_ended`.
@@ -70,37 +71,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **No new attempt of an activity runs once its workflow has ended.** A
-  workflow failed from outside its activities (its `settings.timeout`, its
-  budget) left its running activities alone, but one that then failed
+  workflow failed from outside its activities (its `settings.timeout`)
+  left its running activities alone, but one that then failed
   retryably was retried, and one whose worker stopped reporting was requeued
   when its timeout passed. Both are now final for a workflow that has
   completed, failed or been cancelled.
-- **A budget stops activities run by any worker, not only the built-in LLM
-  activities** ([#62](https://github.com/kruxia/kruxiaflow/issues/62)). The
+- **A workflow's budget stops activities run by any worker, not only the
+  built-in LLM activities**
+  ([#62](https://github.com/kruxia/kruxiaflow/issues/62)). The
   only budget check ran for `llm_prompt` and `embedding`. An external
   worker's reported cost was recorded and counted in the workflow's total,
   but nothing compared it with a limit, so a workflow of external activities
-  completed however far over its budget it was. With `action: abort`:
-  - **Before any activity is scheduled**, and before any retry runs, the cost
-    recorded so far is compared with the limits: the workflow's cost with the
-    workflow's limit, the activity's own cost with its
-    `settings.budget.limit`. Once a limit is reached the activity is not
-    queued: it fails with `Budget exceeded before execution: ...`, a
-    zero-cost `abort` row records the refusal, and a requeued retry is
-    withdrawn. A limit is reached when the cost equals or passes it.
-  - **When recorded cost reaches the workflow's limit and work is still
-    outstanding** (activities queued, running or waiting for a signal), the
-    workflow fails at once with `error_code: BUDGET_EXCEEDED`, and queued
-    activities no worker has claimed are withdrawn. If the completion that
-    reached the limit was the workflow's last step, the workflow completes.
+  completed however far over its budget it was.
+  - **A budget stops the activities that may spend**, the *budgeted* ones:
+    `llm_prompt` and `embedding`, and every activity run by a worker other
+    than `std`, with nothing added to the definition. A worker of your own
+    can report a cost for anything it runs, and the engine cannot tell in
+    advance whether it will. The `std` worker's other activities cost
+    nothing and are never refused for budget.
+  - **`settings.budget` on an activity changes that for the one activity**,
+    and its `limit` is now optional: `budget: {action: continue}` exempts a
+    step of your own worker that spends nothing, and `budget: {}` makes a
+    `std` activity budgeted (a call to a paid API, say).
+  - **Before a budgeted activity is scheduled**, and before a retry of it
+    runs, the cost recorded so far is compared with the limits: the
+    workflow's cost with the workflow's limit, the activity's own cost with
+    its `settings.budget.limit`. Once a limit is reached under `abort` the
+    activity is not queued: it fails with
+    `Budget exceeded before execution: ...`, a zero-cost `abort` row records
+    the refusal, and a requeued retry is withdrawn. A limit is reached when
+    the cost equals or passes it.
+  - **The rest of the workflow is not affected.** Steps that depend on the
+    refused activity are skipped as for any failed activity; steps that do
+    not depend on it run, and an activity that is not budgeted is never
+    refused, whatever has been spent. Spending the budget does not fail the
+    workflow by itself.
+  - An activity already queued or running is not stopped: the check is made
+    when an activity is scheduled.
   - `activity_costs.budget_exceeded` is now set on the cost rows that reach
     a budget, under either action. It was always `false`.
-  - An activity that is already running is still not interrupted: its cost
-    is known when it reports.
-  - **This also changes workflows that mix LLM and other activities:** a
-    step after the budget is reached is now refused whatever it is (an
-    `http_request` that posts the result, for example), where before only an
-    LLM step was.
+  - **To use it with your own workers**, report cost on `/complete` and
+    `/fail`. A workflow-level budget alone stops them.
+  - **API:** `BudgetSettings::limit` is `Option<Decimal>` and
+    `BudgetSettings::action` is `Option<BudgetAction>` (always `Some` when
+    there is a limit; a budget without a limit and without an action follows
+    the workflow's). In the REST API's definition schema both are optional.
 - **A budget limit given only at submission is enforced.** With
   `budget_limit_usd` on the MCP server's `submit_workflow` and no
   `settings.budget` in the definition there was no action to apply, so the
@@ -118,10 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remove an enum value: the down migration turns cancelled workflows into
   failed ones and deletes their `WorkflowCancelled` events, and the values
   stay in their types.
-- **Workflows with a budget and `action: abort` (the default) can now fail
-  where they completed before**: when a non-LLM step would run after the
-  limit is reached, or when the limit was given only at submission. Use
-  `action: continue` to record without enforcing.
+- **Workflows can now fail on budget where they completed before**: under a
+  workflow budget or a budget of their own, activities run by a worker other
+  than `std` are refused once the budget is spent, as are `std` activities
+  that have `settings.budget` (both were recorded and never enforced), and a
+  limit given only at submission is enforced (it never was, for any
+  activity). Use `action: continue` on the workflow's budget to record
+  without enforcing, or `settings: {budget: {action: continue}}` on a step
+  of your own worker that must run whatever has been spent. The `std`
+  worker's activities other than `llm_prompt` and `embedding`, without
+  `settings.budget`, behave as before.
 
 ## [0.12.6] - 2026-11-23
 
