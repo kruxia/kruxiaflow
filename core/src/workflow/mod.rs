@@ -29,4 +29,7 @@ pub use repository::{
     RepositoryError, StoreResult, StoredWorkflowDefinition, WorkflowDefinitionRepository,
 };
 
-pub use service::{CreatedWorkflow, WorkflowService, WorkflowServiceError, WorkflowServiceResult};
+pub use service::{
+    CancelOutcome, CancelWorkflowError, CreatedWorkflow, WorkflowService, WorkflowServiceError,
+    WorkflowServiceResult,
+};

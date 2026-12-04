@@ -365,6 +365,77 @@ on both `/complete` and `/fail`. Workflow-level budgets
 `workflows.budget_limit_usd` at submission and enforced by the same
 scheduling-time budget check as activity-level budgets.
 
+**Budget enforcement** applies to **budgeted activities**, the ones that may
+spend (`is_budgeted`, #62): `llm_prompt` and `embedding`, every activity run
+by a worker other than `std`, and any activity whose definition has
+`settings.budget`. A workflow's budget alone therefore stops an external
+worker's activities: such a worker can report a cost for anything it runs,
+and the engine cannot tell in advance whether it will. The `std` worker's
+other activities cost nothing, are not budgeted and are never refused for
+budget. `settings.budget` adjusts this per activity and needs no limit of its
+own: `budget: {}` makes a `std` activity budgeted, spending from the
+workflow's budget, and `budget: {action: continue}` exempts an external
+activity that spends nothing. Enforcement compares cost already recorded with
+the limits, so it needs no estimate of what an activity will spend:
+
+- **Before a budgeted activity is scheduled**, and before a retry of it runs
+  (`budget_refusal`): if the workflow's recorded cost has reached the
+  workflow's limit, or the activity's own recorded cost (all attempts and
+  loop rounds) has reached its `settings.budget.limit`, and the action is
+  `abort`, the activity is not queued. It fails with
+  `Budget exceeded before execution: ...`, a zero-cost `activity_costs` row
+  with `budget_event = 'abort'` records the refusal, and a retry the queue
+  had already requeued is withdrawn with `ActivityQueue::cancel_pending`.
+  The check comes before the activity takes a held signal or opens a signal
+  wait, and again when its wait ends. `llm_prompt` and `embedding` are
+  checked on an estimate of their own cost as well, as before.
+- **The rest of the workflow is not touched.** A refused activity is a failed
+  activity: its dependents are skipped by the ordinary dependency evaluation
+  (unless a condition picks the failure), activities that do not depend on it
+  are scheduled and run as usual, and the workflow ends as failed when
+  nothing is left. Spending a budget does not fail the workflow, withdraw
+  queued work or close waits.
+- **The action** is the one the activity's own budget states, else the
+  workflow's, else `abort`, so a limit given only at submission is enforced.
+  A budget with a limit always states one: `BudgetSettings` is deserialized
+  through `budget_fields::BudgetSettings`, which fills in `abort` when a
+  limit is given without an action, as it was always stored. A budget
+  without a limit keeps "not stated", so a bare marker follows the
+  workflow's action.
+- **When cost is recorded** from a completion or a failure, each
+  `activity_costs` row's `budget_exceeded` says whether a budget was reached
+  once its cost was added, under either action.
+- **A limit is reached** when the recorded cost equals or passes it. An
+  activity that is already queued or running is not stopped: the check is
+  made at scheduling, and the engine learns what an activity spent when it
+  reports, so activities scheduled together can take a workflow past its
+  limit.
+
+The workflow's limit and recorded cost (`workflows.budget_limit_usd` and
+`total_cost_usd`, which a trigger keeps equal to the sum of the workflow's
+`activity_costs`) are read with the workflow's state in one query
+(`load_materialized_state_and_budget`), and the orchestrator adds what it
+records during a pass. The check therefore costs nothing for an activity that
+is not budgeted, and a query only for one with a limit of its own.
+
+**Why**: the only budget check ran for `llm_prompt` and `embedding`, because
+it was built on a price estimate. An external worker's cost was recorded and
+counted in the workflow's total, but nothing compared it with a limit: a
+workflow of external activities ran to completion however far over budget it
+was, and its cost rows said `budget_exceeded = false` as a constant. A first
+version of the fix refused every activity once the workflow's budget was
+spent, and failed the workflow outright if work was outstanding. That stopped
+steps that spend nothing (posting a result, recording a decision, cleaning
+up), and steps on branches that had nothing to do with the spending. A budget
+is about the activities that spend it, so only they are refused, and the
+dependency graph decides what follows. Which activities spend is decided by
+worker, not by a marker on each activity: a second version refused only
+activities that declared `settings.budget`, which left a workflow budget
+unable to stop an external worker's activities by itself, the case #62 was
+filed for. The `std` worker's activities are the only ones the engine knows
+to be free, so every other worker's are treated as spending unless the
+definition exempts them.
+
 **Architecture Decision: Built-in Worker Uses API Server**
 
 The built-in worker is implemented as an HTTP client to the API server rather than directly accessing service interfaces (ActivityQueue, EventSource, etc.). This design choice was made after evaluating two approaches:
@@ -2010,9 +2081,11 @@ retry; on terminal failure the activity fails in workflow state, skips
 propagate, and `WorkflowFailed` publishes within one poll interval with no
 restart required. Orchestrator-internal `ActivityFailed` publishers (poison
 events, stale-activity timeout, signal expiry, budget aborts) are terminal
-by construction (`will_retry: false`; absent also means false). A retry that
-would exceed an LLM budget is withdrawn via `ActivityQueue::cancel_pending`
-and fails permanently, preserving budget enforcement on the retry path.
+by construction (`will_retry: false`; absent also means false). A retry of
+any activity whose budget is already reached, or of an LLM activity that
+would exceed one on its estimate, is withdrawn via
+`ActivityQueue::cancel_pending` and fails permanently, preserving budget
+enforcement on the retry path.
 
 Event dedup is **attempt-aware**: the `workflow_events` unique index includes
 the payload's `attempt`, so each attempt's `ActivityFailed` (and retry
@@ -2021,6 +2094,76 @@ still dedupe. Event types that carry no attempt keep one-slot idempotency
 (`NULLS NOT DISTINCT`). Without this, the first retryable failure would
 occupy the activity's only `ActivityFailed` slot and the terminal failure
 event would be silently dropped — the workflow could never fail live.
+
+### Workflow Cancellation
+
+`POST /api/v1/workflows/{id}/cancel` (and the MCP `cancel_workflow` tool)
+ends a workflow that has not ended, with the status `cancelled`.
+`WorkflowService::cancel_workflow` only publishes a `WorkflowCancelled`
+event; the orchestrator is still the single writer of workflow state, and
+applies the event in order with the workflow's other events.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API Server
+    participant S as Event Stream
+    participant O as Orchestrator
+    participant Q as Activity Queue
+    participant W as Worker
+
+    C->>A: POST /api/v1/workflows/ID/cancel
+    A->>S: publish WorkflowCancelled
+    A-->>C: 202, outcome requested
+    S->>O: WorkflowCancelled
+    O->>O: status cancelled, unstarted activities skipped
+    O->>Q: withdraw rows no worker has claimed
+    O->>O: close signal waits, discard held signals
+    W->>A: complete or fail a running activity
+    A->>S: publish ActivityCompleted or ActivityFailed
+    S->>O: record outputs and cost, schedule nothing
+```
+
+- **Applying it** (`apply_event_to_state`): a workflow that is not terminal
+  becomes `Cancelled`, with `Workflow cancelled[: reason]` as its
+  `error_message`. A request that arrives after the workflow completed or
+  failed changes nothing, and a `WorkflowCompleted` or `WorkflowFailed` that
+  arrives after the cancellation does not replace it: the first terminal
+  status stands. The API reads the status only to answer the caller (404,
+  409 for a workflow that has ended, 200 for one already cancelled); the
+  event has one dedup slot per workflow, so repeated requests publish once.
+- **Terminal handling**: `cancelled` is terminal (`WorkflowStatus::is_terminal`),
+  so every later pass skips scheduling. The pass that processes
+  `WorkflowCancelled` withdraws the queue rows no worker has claimed
+  (`cancel_workflow_pending`, as for a workflow failed from outside), discards
+  held signals and closes open signal waits. It then marks as `Skipped` every
+  activity that had not started: `NotScheduled`, `Waiting`, and `Pending`
+  ones whose queue row is not `running`.
+- **Running activities are not interrupted.** There is no hot cancellation:
+  the worker is not told, and its heartbeats are accepted. The activity stays
+  `Pending` in state, so its `ActivityCompleted` or `ActivityFailed` passes
+  the duplicate guard and its outputs and cost are recorded; the terminal
+  check then stops the pass before anything is scheduled.
+- **No new attempt runs for an ended workflow.** The queue decides retries
+  before the orchestrator sees a failure and does not know the workflow has
+  ended, so a retryable failure is requeued; the orchestrator withdraws that
+  row (`retry_in_ended_workflow`) and the failure is terminal. If a worker
+  claimed the retry first, that attempt is in flight like any other and is
+  left to report. A running activity that never reports is failed, not
+  reset, when its timeout passes: `reclaim_stale_activities` does not requeue
+  an activity whose workflow is completed, failed or cancelled. Both hold for
+  a workflow failed from outside (its timeout) as well.
+- **`unique_key`** is released by a cancelled workflow as by a failed one
+  (the partial unique index excludes both).
+
+**Why**: a workflow could only end by completing, failing or timing out. A
+wait with no timeout (#70) made that pressing: a workflow waiting for a
+decision nobody would make stayed `running` for good. `cancelled` is a status
+of its own, not `failed`, so that a deliberate stop reads as one in lists,
+filters and dashboards. Running activities are left alone because stopping
+one safely needs the worker's cooperation, and an activity cut off part-way
+may have spent money or changed something that its report would have
+recorded.
 
 ### Workflow State Management
 
@@ -3007,6 +3150,25 @@ activity is queued in that pass with the signal's data and never enters
 the pass's own transaction, so a held signal is consumed only if the state
 that queued the activity is saved; a failed pass leaves it held.
 
+**Waits with no timeout** (#70): `timeout_seconds` is optional. Without it
+the subscription row's `timeout_at` is NULL, and the expiry checker, which
+reads `timeout_at <= now`, never picks the row: the wait ends when its signal
+arrives. Nothing about the wait lives in memory, so it holds across restarts
+exactly as a timed wait does. `on_timeout` describes a timeout such a wait
+doesn't have, so a definition that gives it without `timeout_seconds` is
+refused at deployment (`WaitForSignalSettings` is deserialized through
+`WaitForSignalFields`, where `on_timeout` is optional, so "given" can be told
+from "left out"), and it is not written back for such a wait.
+
+When a workflow ends (`WorkflowCompleted`, `WorkflowFailed` or
+`WorkflowCancelled`), the
+orchestrator deletes the subscription rows it still has (`close_waits`), with
+its held signals. A timed wait left open by a workflow that failed around it
+used to stay until it expired; one with no timeout would stay for good, and
+the signal API would answer `"signaled": true` for a workflow in which
+nothing can run. With the row gone the signal is refused with
+`workflow_ended`.
+
 Taking a held signal publishes its `ActivitySignaled` event, with the
 activity's loop round and `"held": true` in the payload beside `event_name`
 and `signal_data`, so the workflow's history shows the signal as it does for
@@ -3022,7 +3184,8 @@ held where the next wait finds it. Without the lock, a signal could be held
 just after its wait opened and stay held while the activity waited.
 
 An activity holds at most 100 signals per event name (`MAX_HELD_SIGNALS`);
-`WorkflowCompleted` / `WorkflowFailed` discard what is still held, and the
+`WorkflowCompleted` / `WorkflowFailed` / `WorkflowCancelled` discard what is
+still held, and the
 rows cascade with the workflow.
 
 **Why**: a loop that waits for input each round is not waiting while the
@@ -3720,7 +3883,7 @@ activities:
 **Activity Settings**:
 - `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`)
 - `timeout_seconds`: Activity execution timeout
-- `budget`: Cost limits for LLM activities (`limit`, `action: abort`)
+- `budget`: A limit of the activity's own (`limit`, `action`); without a limit, makes a `std` activity budgeted (`{}`) or exempts another worker's (`action: continue`)
 - `delay`: Delayed execution for rate limiting (e.g., `"5s"`)
 - `scheduled_for`: Absolute scheduling timestamp
 - `delay` and `scheduled_for` apply each time the orchestrator schedules the activity: its first run and every later round of a loop. A retry is rescheduled by the queue with the retry backoff instead
@@ -3733,8 +3896,9 @@ activities:
   only a partial index of running workflows that have a deadline. There is no
   server-wide workflow timeout: a workflow whose definition sets none runs
   until it completes or fails, for years if need be, at no cost to the
-  checker. Activity timeouts (`timeout_seconds`) and signal waits still bound
-  their own steps.
+  checker. Activity timeouts (`timeout_seconds`) and signal waits with a
+  timeout still bound their own steps; a signal wait with no timeout lasts
+  until its signal arrives or the workflow ends.
 - `budget`: Workflow-level cost limit (`limit`, `action`)
 
 **Iterative Workflows (Loops)**:
