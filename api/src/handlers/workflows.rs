@@ -7,8 +7,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use kruxiaflow_core::workflow::{
-    WorkflowFilters, WorkflowQueryError, WorkflowQueryService, WorkflowService,
-    WorkflowServiceError,
+    CancelOutcome, CancelWorkflowError, WorkflowFilters, WorkflowQueryError, WorkflowQueryService,
+    WorkflowService, WorkflowServiceError,
 };
 use kruxiaflow_core::{WorkflowActivityStatus, WorkflowStatus};
 use serde::{Deserialize, Serialize};
@@ -403,7 +403,7 @@ pub struct WorkflowSummary {
     #[schema(example = "550e8400-e29b-41d4-a716-446655440000")]
     pub id: Uuid,
 
-    /// Workflow status: created, running, completed, failed, or paused
+    /// Workflow status: created, running, completed, failed, paused, or cancelled
     #[schema(value_type = String, example = "running")]
     pub status: WorkflowStatus,
 
@@ -494,11 +494,22 @@ pub async fn get_workflow(
     // A failed activity's error is the most specific reason; the workflow-level
     // error_message covers failures where no activity ever ran (e.g. timeout
     // with nothing claimed — nukumori-support-needs item 12)
-    let error_message = activities
-        .iter()
-        .find(|a| a.status == WorkflowActivityStatus::Failed && a.error.is_some())
-        .and_then(|a| a.error.clone())
-        .or_else(|| workflow.error_message.clone());
+    // For a cancelled workflow the reason is the cancellation, whatever had
+    // failed before it.
+    let failed_activity_error = || {
+        activities
+            .iter()
+            .find(|a| a.status == WorkflowActivityStatus::Failed && a.error.is_some())
+            .and_then(|a| a.error.clone())
+    };
+    let error_message = if workflow.status == "cancelled" {
+        workflow
+            .error_message
+            .clone()
+            .or_else(failed_activity_error)
+    } else {
+        failed_activity_error().or_else(|| workflow.error_message.clone())
+    };
 
     Ok(Json(GetWorkflowResponse {
         id: workflow.id,
@@ -510,6 +521,160 @@ pub async fn get_workflow(
         error_message,
         state_data: workflow.state_data,
     }))
+}
+
+/// Longest reason a cancel request may give
+const MAX_CANCEL_REASON_CHARS: usize = 1000;
+
+/// Cancel workflow request
+///
+/// The body is optional: a request without one cancels with no reason.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct CancelWorkflowRequest {
+    /// Why the workflow is cancelled (at most 1000 characters). Recorded on
+    /// the workflow as `error_message`: `Workflow cancelled: <reason>`
+    #[schema(example = "Draft withdrawn by its author")]
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl CancelWorkflowRequest {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = ValidationErrors::new();
+        if let Some(reason) = &self.reason
+            && reason.chars().count() > MAX_CANCEL_REASON_CHARS
+        {
+            errors.add("reason", "Reason must be 1000 characters or less");
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Cancel workflow response
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CancelWorkflowResponse {
+    /// The workflow the request was for
+    #[schema(example = "550e8400-e29b-41d4-a716-446655440000")]
+    pub workflow_id: Uuid,
+
+    /// `requested`: the cancellation is accepted, and the workflow becomes
+    /// `cancelled` when the orchestrator processes it (normally within
+    /// milliseconds). `already_cancelled`: the workflow was cancelled before
+    /// this request.
+    #[schema(example = "requested")]
+    pub outcome: String,
+
+    /// Message describing the result
+    #[schema(example = "Cancellation requested")]
+    pub message: String,
+}
+
+/// Cancel a workflow
+///
+/// Endpoint: POST /api/v1/workflows/{workflow_id}/cancel
+///
+/// Ends a workflow that has not ended, with the status `cancelled`. Nothing
+/// more is scheduled for it; queued activities that no worker has claimed are
+/// withdrawn, and open signal waits are closed. Activities that are already
+/// running are not interrupted: they finish on their own, and their outputs
+/// and cost are recorded.
+///
+/// Cancellation is asynchronous: the orchestrator applies it in order with
+/// the workflow's other events. A workflow that completes or fails before
+/// the request is processed keeps that status.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workflows/{workflow_id}/cancel",
+    tag = "Workflows",
+    params(
+        ("workflow_id" = Uuid, Path, description = "Workflow ID")
+    ),
+    request_body(content = Option<CancelWorkflowRequest>, description = "Optional: the reason"),
+    responses(
+        (status = 202, description = "Cancellation requested", body = CancelWorkflowResponse),
+        (status = 200, description = "The workflow was already cancelled", body = CancelWorkflowResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "Workflow not found"),
+        (status = 409, description = "The workflow has already completed or failed"),
+        (status = 422, description = "Validation error")
+    ),
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+#[tracing::instrument(
+    skip(service, claims, body),
+    fields(
+        workflow_id = %workflow_id,
+        user = %claims.subject()
+    )
+)]
+pub async fn cancel_workflow(
+    service: WorkflowService,
+    Extension(claims): Extension<ValidatedClaims>,
+    Path(workflow_id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> ApiResult<(StatusCode, Json<CancelWorkflowResponse>)> {
+    // The body is optional; when there is one it must be the request's JSON
+    let request: CancelWorkflowRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        CancelWorkflowRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            let mut errors = ValidationErrors::new();
+            errors.add("body", format!("Invalid cancel request: {e}"));
+            AppError::ValidationError(errors)
+        })?
+    };
+    request.validate().map_err(AppError::ValidationError)?;
+
+    let reason = request
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+
+    let outcome = service
+        .cancel_workflow(workflow_id, reason, Some(claims.subject()))
+        .await
+        .map_err(|e| match e {
+            CancelWorkflowError::NotFound(id) => {
+                tracing::warn!("Workflow not found: {}", id);
+                AppError::NotFound(format!("Workflow '{}' not found", id))
+            }
+            CancelWorkflowError::AlreadyEnded {
+                workflow_id,
+                status,
+            } => AppError::Conflict(format!(
+                "Workflow '{}' has already {} and cannot be cancelled",
+                workflow_id, status
+            )),
+            CancelWorkflowError::DatabaseError(e) => {
+                tracing::error!("Database error cancelling workflow: {:?}", e);
+                AppError::DatabaseError(e)
+            }
+        })?;
+
+    let (status, outcome, message) = match outcome {
+        CancelOutcome::Requested => (StatusCode::ACCEPTED, "requested", "Cancellation requested"),
+        CancelOutcome::AlreadyCancelled => (
+            StatusCode::OK,
+            "already_cancelled",
+            "Workflow is already cancelled",
+        ),
+    };
+
+    Ok((
+        status,
+        Json(CancelWorkflowResponse {
+            workflow_id,
+            outcome: outcome.to_string(),
+            message: message.to_string(),
+        }),
+    ))
 }
 
 /// Parse activities from JSONB value into structured ActivityState objects

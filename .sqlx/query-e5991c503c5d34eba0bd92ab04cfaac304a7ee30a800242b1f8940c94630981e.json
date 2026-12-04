@@ -18,7 +18,8 @@
                 "running",
                 "completed",
                 "failed",
-                "paused"
+                "paused",
+                "cancelled"
               ]
             }
           }

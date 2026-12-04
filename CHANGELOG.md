@@ -18,6 +18,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CostCalculator::get_pricing`, `batch_get_pricing`) fall back to the `*`
   row; no schema change. See `docs/budget-configuration.md`.
 
+## [0.13.0] - 2026-12-03
+
+### Added
+
+- **A workflow can be cancelled.**
+  `POST /api/v1/workflows/{workflow_id}/cancel`, with an optional
+  `{"reason": "..."}`, ends a workflow that has not ended. Its status becomes
+  `cancelled`, a new status, and its `error_message`
+  `Workflow cancelled[: reason]`.
+  - Nothing more is scheduled. Queued activities no worker has claimed are
+    withdrawn, open signal waits are closed, and activities that had not
+    started become `skipped`.
+  - **Activities that are already running are not interrupted.** They finish
+    on their own, and their outputs and cost are recorded. One that fails
+    afterwards is not retried, and one whose worker never reports is failed
+    when its timeout passes.
+  - The request answers `202` with `"outcome": "requested"`: the orchestrator
+    applies it in order with the workflow's other events, normally within
+    milliseconds. A workflow that has completed or failed answers `409`, one
+    already cancelled `200`, and one that completes before the request is
+    applied keeps its status.
+  - A cancelled workflow releases its `unique_key`, as a failed one does.
+  - The MCP server has the `cancel_workflow` tool again, on the same service.
+  - A new event type, `WorkflowCancelled`, on the event stream and the
+    WebSocket filter. Migrations `20261202000002` (the `cancelled` status
+    and the event type) and `20261202000003` (the `unique_key` index).
+  - **API:** `WorkflowStatus::Cancelled`, `WorkflowStatus::is_terminal`,
+    `WorkflowEventType::WorkflowCancelled`,
+    `WorkflowService::cancel_workflow`. Code that matches on the status or
+    the event type exhaustively needs the new arm.
+- **A wait for a signal can have no timeout**
+  ([#70](https://github.com/kruxia/kruxiaflow/issues/70)).
+  `wait_for_signal.timeout_seconds` is now optional. Without it the wait
+  lasts until a signal with its `event_name` arrives: nothing expires it, and
+  it holds across restarts as a timed wait does. `hold_early`, `{{SIGNAL}}`
+  and loops work with it unchanged. A definition no longer has to state a
+  limit nobody chose.
+  - `on_timeout` without `timeout_seconds` is refused at deployment, with a
+    message that says so: it would describe a timeout the wait doesn't have.
+  - Migration `20261202000001` makes
+    `activity_event_subscriptions.timeout_at` nullable; NULL is a wait with no
+    timeout. Its down migration gives such waits a deadline 100 years after
+    they began.
+  - The `ActivityWaiting` event carries `"timeout_seconds": null` and
+    `"on_timeout": null` for such a wait.
+  - **API:** `WaitForSignalSettings::timeout_seconds` and
+    `NewSubscription::timeout_seconds` are `Option<u64>`, and
+    `ActivitySubscription::timeout_at` is `Option<DateTime<Utc>>`. In the
+    REST API's definition schema, `timeout_seconds` and `on_timeout` are
+    optional, and both are absent for a wait with no timeout.
+
+### Changed
+
+- **A budgeted step whose budget is already reached fails instead of
+  starting to wait for a signal.** The budget was checked only when the wait
+  ended.
+- **A workflow that ends closes the signal waits it still has open.** A wait
+  left open by a workflow that failed around it (its `settings.timeout`)
+  stayed until it timed out, and a signal sent meanwhile was
+  answered `"signaled": true` although nothing could run. The wait is now
+  removed when the workflow completes or fails, and the signal is refused
+  with `workflow_ended`.
+
+### Fixed
+
+- **No new attempt of an activity runs once its workflow has ended.** A
+  workflow failed from outside its activities (its `settings.timeout`)
+  left its running activities alone, but one that then failed
+  retryably was retried, and one whose worker stopped reporting was requeued
+  when its timeout passed. Both are now final for a workflow that has
+  completed, failed or been cancelled.
+- **A workflow's budget stops activities run by any worker, not only the
+  built-in LLM activities**
+  ([#62](https://github.com/kruxia/kruxiaflow/issues/62)). The
+  only budget check ran for `llm_prompt` and `embedding`. An external
+  worker's reported cost was recorded and counted in the workflow's total,
+  but nothing compared it with a limit, so a workflow of external activities
+  completed however far over its budget it was.
+  - **A budget stops the activities that may spend**, the *budgeted* ones:
+    `llm_prompt` and `embedding`, and every activity run by a worker other
+    than `std`, with nothing added to the definition. A worker of your own
+    can report a cost for anything it runs, and the engine cannot tell in
+    advance whether it will. The `std` worker's other activities cost
+    nothing and are never refused for budget.
+  - **`settings.budget` on an activity changes that for the one activity**,
+    and its `limit` is now optional: `budget: {action: continue}` exempts a
+    step of your own worker that spends nothing, and `budget: {}` makes a
+    `std` activity budgeted (a call to a paid API, say).
+  - **Before a budgeted activity is scheduled**, and before a retry of it
+    runs, the cost recorded so far is compared with the limits: the
+    workflow's cost with the workflow's limit, the activity's own cost with
+    its `settings.budget.limit`. Once a limit is reached under `abort` the
+    activity is not queued: it fails with
+    `Budget exceeded before execution: ...`, a zero-cost `abort` row records
+    the refusal, and a requeued retry is withdrawn. A limit is reached when
+    the cost equals or passes it.
+  - **The rest of the workflow is not affected.** Steps that depend on the
+    refused activity are skipped as for any failed activity; steps that do
+    not depend on it run, and an activity that is not budgeted is never
+    refused, whatever has been spent. Spending the budget does not fail the
+    workflow by itself.
+  - An activity already queued or running is not stopped: the check is made
+    when an activity is scheduled.
+  - `activity_costs.budget_exceeded` is now set on the cost rows that reach
+    a budget, under either action. It was always `false`.
+  - **To use it with your own workers**, report cost on `/complete` and
+    `/fail`. A workflow-level budget alone stops them.
+  - **API:** `BudgetSettings::limit` is `Option<Decimal>` and
+    `BudgetSettings::action` is `Option<BudgetAction>` (always `Some` when
+    there is a limit; a budget without a limit and without an action follows
+    the workflow's). In the REST API's definition schema both are optional.
+- **A budget limit given only at submission is enforced.** With
+  `budget_limit_usd` on the MCP server's `submit_workflow` and no
+  `settings.budget` in the definition there was no action to apply, so the
+  limit was recorded and never enforced, for LLM activities included. The
+  action now defaults to `abort`, as it does inside `settings.budget`.
+
+### Upgrading
+
+- **Run the migrations before starting the new version**, as usual: a wait
+  with no timeout cannot be stored until `timeout_at` is nullable, and a
+  workflow cannot be cancelled until the status exists.
+- **Clients that read a workflow's status must expect `cancelled`**, and
+  event consumers `WorkflowCancelled`. An older process cannot read either,
+  so upgrade every process before cancelling a workflow. PostgreSQL cannot
+  remove an enum value: the down migration turns cancelled workflows into
+  failed ones and deletes their `WorkflowCancelled` events, and the values
+  stay in their types.
+- **Workflows can now fail on budget where they completed before**: under a
+  workflow budget or a budget of their own, activities run by a worker other
+  than `std` are refused once the budget is spent, as are `std` activities
+  that have `settings.budget` (both were recorded and never enforced), and a
+  limit given only at submission is enforced (it never was, for any
+  activity). Use `action: continue` on the workflow's budget to record
+  without enforcing, or `settings: {budget: {action: continue}}` on a step
+  of your own worker that must run whatever has been spent. The `std`
+  worker's activities other than `llm_prompt` and `embedding`, without
+  `settings.budget`, behave as before.
+
 ## [0.12.6] - 2026-11-23
 
 ### Changed
