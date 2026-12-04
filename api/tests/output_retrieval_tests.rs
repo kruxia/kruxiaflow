@@ -324,19 +324,28 @@ async fn test_get_activity_output_returns_every_loop_round(pool: PgPool) {
 
     let auth = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
     let response = server
-        .get(&format!("/api/v1/workflows/{}/activities/step1/output", workflow_id))
+        .get(&format!(
+            "/api/v1/workflows/{}/activities/step1/output",
+            workflow_id
+        ))
         .add_header(HeaderName::from_static("authorization"), auth.clone())
         .await;
     assert_eq!(response.status_code(), StatusCode::OK);
     let body: GetActivityOutputResponse = response.json();
     assert_eq!(body.output.as_ref().unwrap()["result"], "round 2");
     let rounds = &body.iteration_outputs.as_ref().expect("iteration_outputs")["result"];
-    assert_eq!(rounds, &vec![json!("round 0"), json!("round 1"), json!("round 2")]);
+    assert_eq!(
+        rounds,
+        &vec![json!("round 0"), json!("round 1"), json!("round 2")]
+    );
 
     // A plain activity has no iteration_outputs in the response
     complete_activity_with_output(&pool, workflow_id, "step1").await;
     let response = server
-        .get(&format!("/api/v1/workflows/{}/activities/step1/output", workflow_id))
+        .get(&format!(
+            "/api/v1/workflows/{}/activities/step1/output",
+            workflow_id
+        ))
         .add_header(HeaderName::from_static("authorization"), auth)
         .await;
     let raw: serde_json::Value = response.json();
