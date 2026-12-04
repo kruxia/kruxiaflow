@@ -364,12 +364,15 @@ pub struct WaitForSignalSettings {
     /// The event name to wait for (matched against signal requests)
     pub event_name: String,
 
-    /// Timeout in seconds before taking the on_timeout action
-    pub timeout_seconds: u64,
+    /// Timeout in seconds before taking the on_timeout action. Absent for a
+    /// wait with no timeout, which ends only when its signal arrives
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 
-    /// Action to take when timeout occurs (default: fail)
-    #[serde(default)]
-    pub on_timeout: OnTimeout,
+    /// Action to take when timeout occurs (default: fail). Absent for a wait
+    /// with no timeout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<OnTimeout>,
 
     /// Hold a signal that arrives while this activity is not waiting, and
     /// deliver it (oldest first) when the activity next waits, instead of
@@ -395,8 +398,9 @@ impl From<kruxiaflow_core::workflow::WaitForSignalSettings> for WaitForSignalSet
     fn from(settings: kruxiaflow_core::workflow::WaitForSignalSettings) -> Self {
         Self {
             event_name: settings.event_name,
+            // A wait with no timeout has no timeout action to show
+            on_timeout: settings.timeout_seconds.map(|_| settings.on_timeout.into()),
             timeout_seconds: settings.timeout_seconds,
-            on_timeout: settings.on_timeout.into(),
             hold_early: settings.hold_early,
         }
     }
@@ -407,7 +411,7 @@ impl From<WaitForSignalSettings> for kruxiaflow_core::workflow::WaitForSignalSet
         Self {
             event_name: settings.event_name,
             timeout_seconds: settings.timeout_seconds,
-            on_timeout: settings.on_timeout.into(),
+            on_timeout: settings.on_timeout.map(Into::into).unwrap_or_default(),
             hold_early: settings.hold_early,
         }
     }
@@ -433,15 +437,25 @@ impl From<OnTimeout> for kruxiaflow_core::workflow::OnTimeout {
     }
 }
 
-/// Budget configuration for activities
+/// Budget configuration, for a workflow or for one activity
+///
+/// A workflow's budget stops the activities that may spend once it is
+/// spent: `llm_prompt`, `embedding`, and every activity run by a worker other
+/// than `std`. On an activity, `settings.budget` gives a limit of its own,
+/// makes a `std` activity budgeted (`{}`), or exempts another worker's
+/// activity that spends nothing (`{"action": "continue"}`); `limit` is
+/// optional there.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BudgetSettings {
-    /// Budget limit in USD
-    pub limit: Decimal,
+    /// Budget limit in USD. Absent on an activity that spends from the
+    /// workflow's budget and has no limit of its own
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Decimal>,
 
-    /// Action when budget exceeded
-    #[serde(default)]
-    pub action: BudgetAction,
+    /// Action when the budget is reached. With a limit, `abort` unless
+    /// stated. Without one, absent unless stated: the workflow's action applies
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<BudgetAction>,
 }
 
 /// Action to take when budget is exceeded
@@ -460,7 +474,7 @@ impl From<kruxiaflow_core::workflow::BudgetSettings> for BudgetSettings {
     fn from(settings: kruxiaflow_core::workflow::BudgetSettings) -> Self {
         Self {
             limit: settings.limit,
-            action: settings.action.into(),
+            action: settings.action.map(Into::into),
         }
     }
 }
@@ -469,7 +483,7 @@ impl From<BudgetSettings> for kruxiaflow_core::workflow::BudgetSettings {
     fn from(settings: BudgetSettings) -> Self {
         Self {
             limit: settings.limit,
-            action: settings.action.into(),
+            action: settings.action.map(Into::into),
         }
     }
 }
@@ -877,8 +891,8 @@ mod tests {
     #[test]
     fn test_budget_settings_roundtrip() {
         let api = BudgetSettings {
-            limit: Decimal::from_str("10.50").unwrap(),
-            action: BudgetAction::Continue,
+            limit: Some(Decimal::from_str("10.50").unwrap()),
+            action: Some(BudgetAction::Continue),
         };
         let core: kruxiaflow_core::workflow::BudgetSettings = api.clone().into();
         let back: BudgetSettings = core.into();
@@ -1016,15 +1030,15 @@ mod tests {
     fn test_wait_for_signal_settings_roundtrip() {
         let api = WaitForSignalSettings {
             event_name: "approval".to_string(),
-            timeout_seconds: 3600,
-            on_timeout: OnTimeout::Skip,
+            timeout_seconds: Some(3600),
+            on_timeout: Some(OnTimeout::Skip),
             hold_early: false,
         };
         let core: kruxiaflow_core::workflow::WaitForSignalSettings = api.into();
         let back: WaitForSignalSettings = core.into();
         assert_eq!(back.event_name, "approval");
-        assert_eq!(back.timeout_seconds, 3600);
-        assert_eq!(back.on_timeout, OnTimeout::Skip);
+        assert_eq!(back.timeout_seconds, Some(3600));
+        assert_eq!(back.on_timeout, Some(OnTimeout::Skip));
     }
 
     // --- ActivitySettings conversion ---
@@ -1054,8 +1068,8 @@ mod tests {
                 max_seconds: 60,
             }),
             budget: Some(BudgetSettings {
-                limit: Decimal::from_str("50.00").unwrap(),
-                action: BudgetAction::Continue,
+                limit: Some(Decimal::from_str("50.00").unwrap()),
+                action: Some(BudgetAction::Continue),
             }),
             cache: true,
             cache_ttl: Some(600),
@@ -1064,8 +1078,8 @@ mod tests {
             scheduled_for: Some("2025-12-01T09:00:00Z".to_string()),
             wait_for_signal: Some(WaitForSignalSettings {
                 event_name: "done".to_string(),
-                timeout_seconds: 120,
-                on_timeout: OnTimeout::Continue,
+                timeout_seconds: Some(120),
+                on_timeout: Some(OnTimeout::Continue),
                 hold_early: false,
             }),
             ..Default::default()
