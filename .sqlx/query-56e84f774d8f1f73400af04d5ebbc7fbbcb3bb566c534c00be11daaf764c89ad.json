@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, definition_name, status AS \"status: WorkflowStatus\", activities, state_data, input, error_message\n           FROM workflows WHERE id = $1",
+  "query": "SELECT id, definition_name, status AS \"status: WorkflowStatus\", activities, state_data, input, error_message,\n                  budget_limit_usd, total_cost_usd\n           FROM workflows WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -25,7 +25,8 @@
                 "running",
                 "completed",
                 "failed",
-                "paused"
+                "paused",
+                "cancelled"
               ]
             }
           }
@@ -50,6 +51,16 @@
         "ordinal": 6,
         "name": "error_message",
         "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "budget_limit_usd",
+        "type_info": "Numeric"
+      },
+      {
+        "ordinal": 8,
+        "name": "total_cost_usd",
+        "type_info": "Numeric"
       }
     ],
     "parameters": {
@@ -64,8 +75,10 @@
       false,
       false,
       false,
+      true,
+      true,
       true
     ]
   },
-  "hash": "2a72b71a7a4984110c77b663029d73cfb5aa28856dd3bc7c830faf7edd3c391c"
+  "hash": "56e84f774d8f1f73400af04d5ebbc7fbbcb3bb566c534c00be11daaf764c89ad"
 }
