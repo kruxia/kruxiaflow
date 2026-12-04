@@ -41,7 +41,19 @@ impl LLMProvider for OllamaProvider {
             "stream": false,
         });
 
+        // Provider options first, so the explicit request fields below win.
+        // `think` is a top-level request field in Ollama; everything else is
+        // a model option.
         let mut options = json!({});
+        if let Some(provider_options) = &request.provider_options {
+            for (key, value) in provider_options {
+                if key == "think" {
+                    body["think"] = value.clone();
+                } else {
+                    options[key] = value.clone();
+                }
+            }
+        }
 
         if let Some(max_tokens) = request.max_tokens {
             options["num_predict"] = json!(max_tokens);
@@ -198,7 +210,7 @@ impl LLMProvider for OllamaProvider {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -248,6 +260,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -290,6 +303,7 @@ mod tests {
             temperature: Some(0.7),
             top_p: Some(0.9),
             stop_sequences: Some(vec!["STOP".to_string()]),
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -328,6 +342,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -355,6 +370,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = provider.prompt(&request).await;
@@ -469,6 +485,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = provider.prompt_stream(&request).await;
@@ -476,5 +493,44 @@ mod tests {
         if let Err(e) = result {
             assert!(e.to_string().contains("Streaming support is post-MVP"));
         }
+    }
+
+    #[tokio::test]
+    async fn test_provider_options_pass_through() {
+        let mock_server = MockServer::start().await;
+
+        // Matches only if `think` is top-level, `num_ctx` is a model option,
+        // and the explicit max_tokens wins over a num_predict option.
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .and(body_partial_json(json!({
+                "think": false,
+                "options": {"num_ctx": 16384, "num_predict": 200, "temperature": 0.2}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": "ok",
+                "done": true,
+                "prompt_eval_count": 1,
+                "eval_count": 1
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+        let options = json!({"think": false, "num_ctx": 16384, "num_predict": 50});
+        let request = PromptRequest {
+            model: "gemma4:12b".to_string(),
+            prompt: "Hello".to_string(),
+            system_prompt: None,
+            max_tokens: Some(200),
+            temperature: Some(0.2),
+            top_p: None,
+            stop_sequences: None,
+            provider_options: options.as_object().cloned(),
+        };
+
+        let response = provider.prompt(&request).await.unwrap();
+        assert_eq!(response.content, "ok");
     }
 }

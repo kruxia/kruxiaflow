@@ -32,6 +32,21 @@ pub struct PromptRequest {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
     pub stop_sequences: Option<Vec<String>>,
+    /// Provider-specific options (see `LLMPromptParams::provider_options`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_options: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Log that a provider doesn't use `provider_options`, when a request sets them.
+pub fn warn_unused_provider_options(provider: &str, request: &PromptRequest) {
+    if let Some(options) = request.provider_options.as_ref().filter(|o| !o.is_empty()) {
+        tracing::warn!(
+            provider,
+            model = %request.model,
+            keys = ?options.keys().collect::<Vec<_>>(),
+            "provider_options are not supported by this provider and were ignored"
+        );
+    }
 }
 
 /// Prompt response

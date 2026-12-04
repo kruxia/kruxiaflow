@@ -135,6 +135,8 @@ impl LLMProvider for GoogleProvider {
     }
 
     async fn prompt(&self, request: &PromptRequest) -> Result<PromptResponse> {
+        warn_unused_provider_options("google", request);
+
         let mut contents = vec![];
 
         // Add system instruction if provided
@@ -519,6 +521,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -570,6 +573,7 @@ mod tests {
             temperature: Some(0.7),
             top_p: Some(0.9),
             stop_sequences: Some(vec!["STOP".to_string()]),
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -617,6 +621,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let response = provider.prompt(&request).await.unwrap();
@@ -644,6 +649,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = provider.prompt(&request).await;
@@ -762,6 +768,7 @@ data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishRe
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let stream = provider.prompt_stream(&request).await.unwrap();
@@ -813,6 +820,7 @@ data: {"candidates":[{"content":{"parts":[{"text":""}],"role":"model"},"finishRe
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = provider.prompt_stream(&request).await;

@@ -166,6 +166,7 @@ impl FallbackChain {
                         temperature: base_request.temperature,
                         top_p: base_request.top_p,
                         stop_sequences: base_request.stop_sequences.clone(),
+                        provider_options: base_request.provider_options.clone(),
                     };
 
                     match provider.prompt(&request).await {
@@ -297,6 +298,7 @@ impl FallbackChain {
                         temperature: base_request.temperature,
                         top_p: base_request.top_p,
                         stop_sequences: base_request.stop_sequences.clone(),
+                        provider_options: base_request.provider_options.clone(),
                     };
 
                     // Use streaming API
@@ -521,6 +523,12 @@ pub struct LLMPromptParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_sequences: Option<Vec<String>>,
 
+    /// Provider-specific request options, passed through to providers that
+    /// support them (currently Ollama: `think`, `num_ctx`, and any other
+    /// Ollama model option). Ignored, with a warning, by other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_options: Option<serde_json::Map<String, serde_json::Value>>,
+
     // Budget-aware parameters (enriched by orchestrator)
     /// Pricing information for all models in the fallback chain
     /// Key: "provider/model" string, Value: ModelPricing
@@ -647,6 +655,7 @@ impl ActivityImpl for LLMPromptActivity {
             temperature: params.temperature,
             top_p: params.top_p,
             stop_sequences: params.stop_sequences,
+            provider_options: params.provider_options,
         };
 
         let response = fallback_chain
@@ -730,6 +739,7 @@ impl StreamingActivity for LLMPromptActivity {
             temperature: params.temperature,
             top_p: params.top_p,
             stop_sequences: params.stop_sequences,
+            provider_options: params.provider_options,
         };
 
         // Use streaming execution
@@ -2379,6 +2389,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = chain.prompt(&request, None).await;
@@ -2434,6 +2445,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = chain.prompt(&request, None).await;
@@ -2485,6 +2497,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let sender = NoOpStreamSender::new();
@@ -2523,6 +2536,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let sender = NoOpStreamSender::new();
@@ -2570,6 +2584,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
         };
 
         let result = chain.prompt(&request, Some(&budget)).await;
