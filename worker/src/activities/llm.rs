@@ -1960,6 +1960,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: None,
+            provider_options: None,
             model_pricing: None,
             activity_budget_limit_usd: None,
             workflow_budget_limit_usd: None,
