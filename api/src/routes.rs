@@ -114,6 +114,11 @@ pub fn protected_routes() -> Router<AppState> {
             "/api/v1/workflows/:workflow_id/signal",
             post(handlers::signal_activity),
         )
+        // Workflow Cancellation
+        .route(
+            "/api/v1/workflows/:workflow_id/cancel",
+            post(handlers::cancel_workflow),
+        )
         // Recurring Schedules
         .route(
             "/api/v1/schedules",

@@ -27,8 +27,8 @@ use crate::handlers::workflow_definitions::{
     GetWorkflowDefinitionResponse, ListWorkflowDefinitionsResponse, WorkflowDefinitionSummary,
 };
 use crate::handlers::workflows::{
-    ActivityState, GetWorkflowResponse, ListWorkflowsResponse, SubmitWorkflowRequest,
-    SubmitWorkflowResponse, WorkflowSummary,
+    ActivityState, CancelWorkflowRequest, CancelWorkflowResponse, GetWorkflowResponse,
+    ListWorkflowsResponse, SubmitWorkflowRequest, SubmitWorkflowResponse, WorkflowSummary,
 };
 use crate::health::{LivenessResponse, PoolMetricsResponse, ReadinessResponse, ServiceInfo};
 use utoipa::OpenApi;
@@ -73,6 +73,7 @@ use utoipa::OpenApi;
         crate::handlers::workflows::submit_workflow,
         crate::handlers::workflows::get_workflow,
         crate::handlers::workflows::list_workflows,
+        crate::handlers::workflows::cancel_workflow,
 
         // Recurring Schedules
         crate::handlers::schedules::create_schedule,
@@ -145,6 +146,8 @@ use utoipa::OpenApi;
             ActivityState,
             ListWorkflowsResponse,
             WorkflowSummary,
+            CancelWorkflowRequest,
+            CancelWorkflowResponse,
 
             // Recurring Schedule schemas
             CreateScheduleRequest,

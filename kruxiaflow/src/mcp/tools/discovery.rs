@@ -364,11 +364,12 @@ impl GetWorkflowAuthoringGuide {
                     "example": "settings:\n  timeout_seconds: 300  # 5 minutes"
                 },
                 "budget": {
-                    "description": "Per-activity cost cap (useful for LLM activities)",
+                    "description": "A cost cap of the activity's own, and control over whether a budget stops it. Once a budget is spent (the workflow's, or the activity's own), a budgeted activity is not run: it fails, and the steps that depend on it are skipped. llm_prompt, embedding and every activity run by a worker other than std are budgeted with nothing added, so a workflow budget alone stops them. The std worker's other activities are never stopped by a budget unless they have settings.budget. An activity on another worker that spends nothing is exempted with action: continue",
                     "fields": {
-                        "limit": "Maximum spend in USD (field name is 'limit', not 'limit_usd')",
-                        "action": "abort (default: stop when the limit is reached) or continue (log a warning and go on)"
+                        "limit": "Optional. Maximum spend in USD for this activity, over all its attempts and loop rounds (field name is 'limit', not 'limit_usd'). Leave it out to spend from the workflow's budget only",
+                        "action": "abort (stop when a limit is reached) or continue (record it and go on). Defaults to abort with a limit; without one, to the workflow's action"
                     },
+                    "no_limit_example": "settings:\n  budget:\n    action: continue  # a step of your own worker that spends nothing: runs whatever has been spent",
                     "example": "settings:\n  budget:\n    limit: 0.50\n    action: abort"
                 },
                 "scheduling": {
@@ -376,7 +377,7 @@ impl GetWorkflowAuthoringGuide {
                     "example": "settings:\n  delay: 60s  # Wait 60 s after dependencies finish"
                 },
                 "signals": {
-                    "description": "Pause the activity until an external signal is received (send it with send_workflow_signal). event_name and timeout_seconds are required; on_timeout is fail (default), continue or skip. Each wait takes one signal. In a loop the activity waits again in every round, for that round's signal",
+                    "description": "Pause the activity until an external signal is received (send it with send_workflow_signal). event_name is required. timeout_seconds is optional: with it, on_timeout is fail (default), continue or skip; without it the wait has no timeout and lasts until its signal arrives, and on_timeout is refused. Each wait takes one signal. In a loop the activity waits again in every round, for that round's signal",
                     "example": "settings:\n  wait_for_signal:\n    event_name: approval\n    timeout_seconds: 3600\n    on_timeout: fail  # Fail after 1 hour if no signal",
                     "hold_early": {
                         "description": "A signal sent while the activity is not waiting (too early, or while a loop is busy with the previous round) is refused, with reason not_waiting. With hold_early: true it is held instead (up to 100 per event name) and delivered, oldest first, when the activity next waits: the activity then runs at once with that signal's data. Signals still held when the workflow ends are discarded",
@@ -410,7 +411,7 @@ impl GetWorkflowAuthoringGuide {
                     "Set iteration_limit on any loop to prevent runaway workflows",
                     "Use budget limits on LLM activities to cap unexpected costs",
                     "Use conditional dependencies to handle expected failure paths",
-                    "Set wait_for_signal timeouts to avoid workflows that hang forever"
+                    "Set wait_for_signal timeout_seconds unless the wait should last until someone decides: a wait with no timeout keeps its workflow running until the signal arrives"
                 ],
                 "security": [
                     "Pass secrets via SECRET references, never hardcode API keys in parameters",
