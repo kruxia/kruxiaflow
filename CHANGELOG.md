@@ -9,14 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
-- **Conditions on a failed or skipped prerequisite (#77).** The model in
-  `docs/conditional-branching.md` said a conditional edge is applicable when
-  its prerequisite completed and its conditions hold. Conditions are in fact
-  evaluated once the prerequisite is terminal, so a conditional edge is also
-  followed after a failure or a skip. The guide now says so, adds a section
-  with the two consequences (a condition that reads a result needs a status
-  guard, and a condition that doesn't mention its prerequisite runs after a
-  failure), and adds both to the pitfalls table. No behavior change.
+- **When a condition is evaluated, and what it needs to run after a failure
+  (#77).** The model in `docs/conditional-branching.md` said a conditional
+  edge is applicable when its prerequisite completed and its conditions
+  hold, without saying how to route on a failure. The guide now states the
+  rule decided in #78: an activity waits for every prerequisite to be
+  terminal; a conditional edge also requires its prerequisite to have
+  completed, unless one of its conditions reads that prerequisite's
+  `status`. A new section, "Routing on a failure or a skip", covers routing
+  on `failed` and `skipped`, the status guard still needed for another
+  step's result and for `{% if %}` in parameters, and new rows in the
+  pitfalls table. The behavior it describes ships with #78; merge this
+  with or after it.
 
 ## [0.13.0] - 2026-12-03
 
