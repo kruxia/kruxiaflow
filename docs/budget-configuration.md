@@ -179,7 +179,8 @@ If either limit is reached:
   `Budget exceeded before execution: ...`, and its dependents are skipped
   unless a condition picks the failure
   (`"{{step.status == 'failed'}}"`). A retry that was already requeued is
-  withdrawn.
+  withdrawn. The workflow's events record the refusal as an `ActivityFailed`
+  with `error_code: BUDGET_EXCEEDED`, and no `ActivityScheduled`.
 - `continue`: the activity runs.
 
 The action is the one the activity's own `settings.budget` states, otherwise

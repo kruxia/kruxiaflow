@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A step that picks up a budget refusal runs, and the workflow ends**
+  ([#79](https://github.com/kruxia/kruxiaflow/issues/79)). When a budget
+  refused an activity before it was scheduled, a dependent whose condition
+  picked the failure (`"{{step.status == 'failed'}}"`) was never scheduled,
+  and the workflow stayed `running` for good. The orchestrator set the
+  refused activity failed in place, after it had chosen what to schedule,
+  and no event followed to schedule the dependent. The same happened to an
+  `llm_prompt` or `embedding` refused on its estimate, and to a step whose
+  signal wait could not be opened.
+  - These activities now fail through a terminal `ActivityFailed` event, as
+    a worker's failure and a template error do, so everything that follows
+    a failure follows these: a step on the failure branch runs, the other
+    dependents are skipped, and the workflow ends.
+  - The event's `error_code` is `BUDGET_EXCEEDED` for a budget refusal and
+    `SIGNAL_SUBSCRIPTION_FAILED` for a wait that could not be opened. The
+    activity's error message is unchanged. Before, these failures had no
+    event at all, and the activity no `completed_at`.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

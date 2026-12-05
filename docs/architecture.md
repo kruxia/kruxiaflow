@@ -386,6 +386,11 @@ the limits, so it needs no estimate of what an activity will spend:
   `Budget exceeded before execution: ...`, a zero-cost `activity_costs` row
   with `budget_event = 'abort'` records the refusal, and a retry the queue
   had already requeued is withdrawn with `ActivityQueue::cancel_pending`.
+  An activity refused before it is scheduled fails through a terminal
+  `ActivityFailed` event (`error_code: BUDGET_EXCEEDED`), as a worker's
+  failure does (`fail_unscheduled_activity`): the orchestrator does not set
+  it failed in place, because only an event starts the evaluation that
+  schedules a step on its failure branch.
   The check comes before the activity takes a held signal or opens a signal
   wait, and again when its wait ends. `llm_prompt` and `embedding` are
   checked on an estimate of their own cost as well, as before.
@@ -2079,9 +2084,12 @@ cap 300s). The decision is published in the `ActivityFailed` payload as
 `will_retry`, and the orchestrator **follows** it — bookkeeping only on
 retry; on terminal failure the activity fails in workflow state, skips
 propagate, and `WorkflowFailed` publishes within one poll interval with no
-restart required. Orchestrator-internal `ActivityFailed` publishers (poison
-events, stale-activity timeout, signal expiry, budget aborts) are terminal
-by construction (`will_retry: false`; absent also means false). A retry of
+restart required. Orchestrator-internal `ActivityFailed` publishers are
+terminal by construction (`will_retry: false`; absent also means false):
+poison events, stale-activity timeout, signal expiry, and an activity the
+orchestrator does not schedule (a template error, `TEMPLATE_ERROR`; a budget
+refusal, `BUDGET_EXCEEDED`; a signal wait that cannot be opened,
+`SIGNAL_SUBSCRIPTION_FAILED`). A retry of
 any activity whose budget is already reached, or of an LLM activity that
 would exceed one on its estimate, is withdrawn via
 `ActivityQueue::cancel_pending` and fails permanently, preserving budget
