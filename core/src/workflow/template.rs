@@ -398,6 +398,28 @@ fn create_template_env() -> Environment<'static> {
     env
 }
 
+/// Whether `template` reads the variable path `path` (`step.status`) or
+/// something under it (`step.status.x`).
+///
+/// Found from the parsed template, without rendering it: in an expression,
+/// through a filter (`{{ step.status | upper }}`), inside `{% if %}`, with
+/// any spacing. A path reached another way is not seen: by subscript
+/// (`step['status']`), or through a variable the template sets
+/// (`{% set s = step %}{{ s.status }}`). Nor is one in a template that does
+/// not parse.
+pub fn template_reads(template: &str, path: &str) -> bool {
+    let env = Environment::new();
+    let Ok(tmpl) = env.template_from_str(template) else {
+        return false;
+    };
+    tmpl.undeclared_variables(true).iter().any(|read| {
+        read == path
+            || read
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 /// Check if a string contains template expressions {{...}}
 fn contains_templates(s: &str) -> bool {
     s.contains("{{") && s.contains("}}")
@@ -2466,5 +2488,36 @@ mod tests {
         let value = Value::String("{{setup.status}}".to_string());
         let result = resolve_template_value(&value, &context).unwrap();
         assert_eq!(result, Value::String("completed".to_string()));
+    }
+
+    #[test]
+    fn test_template_reads_finds_a_path_however_it_is_written() {
+        for template in [
+            "{{ step.status == 'failed' }}",
+            "{{step.status=='failed'}}",
+            "{{ step.status | upper == 'FAILED' }}",
+            "{{ step.status in ['failed', 'skipped'] }}",
+            "{% if step.status != 'completed' %}true{% endif %}",
+            "{{ INPUT.go and step.status == 'skipped' }}",
+            "{{ step.status.length }}",
+        ] {
+            assert!(template_reads(template, "step.status"), "{template}");
+        }
+    }
+
+    #[test]
+    fn test_template_reads_misses_other_paths() {
+        for template in [
+            "{{ INPUT.publish }}",
+            "{{ step.result.status == 'ok' }}",
+            "{{ other.status == 'failed' }}",
+            "{{ step.statuses }}",
+            "{{ step['status'] == 'failed' }}",
+            "{% set s = step %}{{ s.status == 'failed' }}",
+            "{{ step.status ==",
+            "no template",
+        ] {
+            assert!(!template_reads(template, "step.status"), "{template}");
+        }
     }
 }

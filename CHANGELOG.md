@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A conditional dependency requires its prerequisite to have completed,
+  unless a condition reads the prerequisite's status
+  ([#78](https://github.com/kruxia/kruxiaflow/issues/78)).** A step on a
+  conditional dependency no longer runs after its prerequisite failed or was
+  skipped just because its conditions are true: a condition that reads only
+  `INPUT`, such as `{{ INPUT.publish }}`, used to let `publish` run on a
+  failed `render`'s missing result. Every conditional dependency now carries
+  an implicit `<prerequisite>.status == 'completed'`, unless one of its own
+  conditions reads that prerequisite's `status`. It is the rule GitHub
+  Actions applies to `if:`.
+  - **Change of behaviour:** a conditional dependency whose conditions don't
+    read its prerequisite's status, when that prerequisite failed or was
+    skipped. Its step used to run if the conditions were true, or fail with
+    `TEMPLATE_ERROR` if they read a result that wasn't there. It is now
+    not applicable, so the step is skipped unless another of its
+    dependencies applies. A workflow that meant to run after a failure this
+    way needs `{{ step.status == 'failed' }}` (or `!= 'completed'`) in the
+    condition.
+  - **Unchanged:** conditions that read the status, such as
+    `{{ step.status == 'failed' }}` and the loops guide's
+    `{{ d_done.status == 'skipped' }}`; unconditional dependencies and loop
+    back-edges, which already required `completed`; and the guard written
+    out by hand, `{{ step.status == 'completed' and ... }}`.
+  - "Reads the status" is decided from the condition's text, so it is fixed
+    with the definition and needs no redeploy: a reference to
+    `step.status` in an expression, through a filter or inside `{% if %}`.
+    One reached by subscript (`step['status']`) or through a variable the
+    template sets is not seen, and the prerequisite must then have
+    completed. The check is made only for a prerequisite that failed or was
+    skipped.
+  - See `docs/conditional-branching.md`, "Routing on a failure or a skip".
+
+### Documentation
+
+- **When a condition is evaluated, and what it needs to run after a failure
+  (#77).** The model in `docs/conditional-branching.md` said a conditional
+  edge is applicable when its prerequisite completed and its conditions
+  hold, without saying how to route on a failure. The guide now states the
+  rule decided in #78: an activity waits for every prerequisite to be
+  terminal; a conditional edge also requires its prerequisite to have
+  completed, unless one of its conditions reads that prerequisite's
+  `status`. A new section, "Routing on a failure or a skip", covers routing
+  on `failed` and `skipped`, the status guard still needed for another
+  step's result and for `{% if %}` in parameters, and new rows in the
+  pitfalls table.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added
