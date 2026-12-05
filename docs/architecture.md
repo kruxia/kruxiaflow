@@ -391,7 +391,7 @@ the limits, so it needs no estimate of what an activity will spend:
   checked on an estimate of their own cost as well, as before.
 - **The rest of the workflow is not touched.** A refused activity is a failed
   activity: its dependents are skipped by the ordinary dependency evaluation
-  (unless a condition picks the failure), activities that do not depend on it
+  (unless a condition reads its status and picks the failure, #78), activities that do not depend on it
   are scheduled and run as usual, and the workflow ends as failed when
   nothing is left. Spending a budget does not fail the workflow, withdraw
   queued work or close waits.
@@ -1790,17 +1790,22 @@ Dependencies can have conditions that determine whether they apply. Understandin
 
 #### Dependency Evaluation Truth Table
 
-| Dependency Status | Has Condition | Condition Value | Result                     |
-|-------------------|---------------|-----------------|----------------------------|
-| Completed         | No            | N/A             | **Satisfied**              |
-| Completed         | Yes           | `true`          | **Satisfied**              |
-| Completed         | Yes           | `false`         | Not applicable (ignored)   |
-| Skipped           | No            | N/A             | Cascades skip to dependent |
-| Skipped           | Yes           | any             | Not applicable (ignored)   |
-| Failed            | No            | N/A             | Cascades skip to dependent |
-| Failed            | Yes           | `true`          | **Satisfied** (explicit)   |
-| Failed            | Yes           | `false`         | Not applicable (ignored)   |
-| Pending/Running   | any           | any             | Not yet evaluable (wait)   |
+| Dependency Status | Has Condition              | Condition Value | Result                     |
+|-------------------|----------------------------|-----------------|----------------------------|
+| Completed         | No                         | N/A             | **Satisfied**              |
+| Completed         | Yes                        | `true`          | **Satisfied**              |
+| Completed         | Yes                        | `false`         | Not applicable (ignored)   |
+| Skipped           | No                         | N/A             | Cascades skip to dependent |
+| Skipped           | Yes, one reads its status  | `true`          | **Satisfied** (explicit)   |
+| Skipped           | Yes, one reads its status  | `false`         | Not applicable (ignored)   |
+| Skipped           | Yes, none reads its status | not evaluated   | Not applicable (ignored)   |
+| Failed            | No                         | N/A             | Cascades skip to dependent |
+| Failed            | Yes, one reads its status  | `true`          | **Satisfied** (explicit)   |
+| Failed            | Yes, one reads its status  | `false`         | Not applicable (ignored)   |
+| Failed            | Yes, none reads its status | not evaluated   | Not applicable (ignored)   |
+| Pending/Running   | any                        | any             | Not yet evaluable (wait)   |
+
+A conditional dependency whose prerequisite failed or was skipped applies only if one of its conditions reads that prerequisite's `status` (`{{ step.status == 'failed' }}`); otherwise its conditions are not evaluated (#78). See [Conditional Branching](conditional-branching.md#routing-on-a-failure-or-a-skip).
 
 #### Converging Exclusive Paths
 
