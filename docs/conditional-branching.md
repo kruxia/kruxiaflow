@@ -13,14 +13,16 @@ Y is true."
 
 ## The model
 
-Every dependency edge has two states for the dependent activity:
+An activity waits until every one of its prerequisites is **terminal**:
+`completed`, `failed` or `skipped`. Until then it is "not ready", and no
+condition is evaluated. Once they all are, each dependency edge is in one
+of two states:
 
 - **Applicable**: the prerequisite has completed AND every condition on
   that edge evaluates to `true`.
 - **Not applicable**: the prerequisite has completed AND at least one
   condition evaluates to `false`; or the prerequisite **failed or was
-  skipped**, in which case the conditions are not evaluated at all. (A
-  prerequisite still running is "not ready" rather than "not applicable.")
+  skipped**, in which case the conditions are not evaluated at all.
 
 The exception is a condition that **reads its prerequisite's status**:
 that edge routes on the outcome itself, so it is evaluated whatever the
@@ -169,6 +171,20 @@ Actions applies to `if:`.
   through a filter or inside `{% if %}`. A status reached another way, by
   subscript (`render['status']`) or through a variable the template sets,
   is not seen, and the edge then requires `render` to have completed.
+- **A result of another step still needs a guard.** The rule covers
+  only the edge's own prerequisite. A condition that reads the result of
+  a different step, which may have been skipped or have failed, fails its
+  activity with `TEMPLATE_ERROR` when that step has no `result`. Check its
+  status first; `and` stops at the first false operand, so the result is
+  read only when there is one:
+
+  ```yaml
+  conditions: ["{{ classify.status == 'completed' and classify.result.score > 0.5 }}"]
+  ```
+
+  The same applies to `{% if %}` blocks in parameters, which this rule
+  doesn't cover: use `{% if step.status == 'completed' %}` around
+  `{{ step.result... }}`.
 - **The guard written out by hand**,
   `{{ render.status == 'completed' and INPUT.publish }}`, keeps its
   meaning.
@@ -178,15 +194,16 @@ prerequisite; this rule doesn't change them.
 
 ## Common pitfalls
 
-| Pattern                                                                  | What you might think          | What actually happens                                                                                                                                                                                  |
-| ------------------------------------------------------------------------ | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Conditional edge + unconditional sibling edge                            | Activity gated on condition   | Always runs (unconditional sibling is applicable)                                                                                                                                                      |
-| `condition:` (singular) at activity level                                | Activity-level gate           | Silently ignored — no such field. Use `conditions:` under `depends_on:`                                                                                                                                |
-| `conditions: ["{{x == true}}", "{{y == true}}"]` on one edge             | Either condition gates        | Both must be true (AND within edge)                                                                                                                                                                    |
-| Multiple `depends_on` edges, each with conditions                        | Both conditions must hold     | Either condition is enough (OR across edges)                                                                                                                                                           |
-| `{% if step is defined %}` around `{{ step.result... }}`                 | Guards a step that hasn't run | Always true: every activity is in the context. Use `{% if step.status == 'completed' %}`; an unguarded reference to a step other than the edge's prerequisite fails the activity with `TEMPLATE_ERROR` |
-| A condition that reads only `INPUT` on an edge whose prerequisite failed | Runs when the input says so   | Skipped: the edge requires its prerequisite to have completed, unless a condition reads the prerequisite's `status`                                                                                    |
-| A failure branch written as `{{ step['status'] == 'failed' }}`           | Runs after `step` failed      | Never runs after a failure: the subscript isn't seen as reading the status. Write `step.status`                                                                                                        |
+| Pattern                                                                  | What you might think                    | What actually happens                                                                                                                                                                                  |
+| ------------------------------------------------------------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Conditional edge + unconditional sibling edge                            | Activity gated on condition             | Always runs (unconditional sibling is applicable)                                                                                                                                                      |
+| `condition:` (singular) at activity level                                | Activity-level gate                     | Silently ignored — no such field. Use `conditions:` under `depends_on:`                                                                                                                                |
+| `conditions: ["{{x == true}}", "{{y == true}}"]` on one edge             | Either condition gates                  | Both must be true (AND within edge)                                                                                                                                                                    |
+| Multiple `depends_on` edges, each with conditions                        | Both conditions must hold               | Either condition is enough (OR across edges)                                                                                                                                                           |
+| `{% if step is defined %}` around `{{ step.result... }}`                 | Guards a step that hasn't run           | Always true: every activity is in the context. Use `{% if step.status == 'completed' %}`; an unguarded reference to a step other than the edge's prerequisite fails the activity with `TEMPLATE_ERROR` |
+| A condition that reads only `INPUT` on an edge whose prerequisite failed | Runs when the input says so             | Skipped: the edge requires its prerequisite to have completed, unless a condition reads the prerequisite's `status`                                                                                    |
+| `{{ other.result.x }}` in a condition on the edge from `step`            | Not applicable when `other` was skipped | Fails the activity with `TEMPLATE_ERROR`: `other` isn't the edge's prerequisite, and a skipped step has no `result`. Check `other.status == 'completed' and` first                                     |
+| A failure branch written as `{{ step['status'] == 'failed' }}`           | Runs after `step` failed                | Never runs after a failure: the subscript isn't seen as reading the status. Write `step.status`                                                                                                        |
 
 ## See also
 
