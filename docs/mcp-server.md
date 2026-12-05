@@ -161,6 +161,7 @@ publishes the port on `127.0.0.1` only).
 |--------------------------|---------------------------------------------------------------|
 | `send_workflow_signal`   | Signal one waiting activity, or every one waiting for a name  |
 | `list_waiting_workflows` | Find workflows blocked on signals (approval gates)            |
+| `cancel_workflow`        | End a workflow that has not ended, as `cancelled`             |
 | `invalidate_cache`       | Drop cached activity results by key or pattern                |
 
 `send_workflow_signal` with an `activity_key` does exactly what
@@ -179,8 +180,14 @@ can't be published, the tool reopens the wait and returns an error instead
 of reporting success, so the signal can be sent again. An empty
 `signal_name` or `activity_key` is a field error.
 
-`cancel_workflow` is intentionally absent until the engine gains a cancel
-endpoint.
+`cancel_workflow` does what `POST /api/v1/workflows/{workflow_id}/cancel`
+does, through the same service: it takes a `workflow_id` and an optional
+`reason`. Nothing more is scheduled for the workflow, queued activities no
+worker has claimed are withdrawn and open signal waits are closed;
+activities already running finish on their own. The cancellation is applied
+asynchronously, so confirm with `get_workflow_status`. A workflow that has
+already completed or failed is an error (`isError`); one already cancelled is
+reported as `"outcome": "already_cancelled"`.
 
 ## Sandboxed code (`run_code`)
 
