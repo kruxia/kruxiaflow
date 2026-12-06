@@ -117,6 +117,12 @@ All external infrastructure dependencies are wrapped in service interfaces:
 **Never Use**:
 - ❌ LISTEN/NOTIFY as the delivery path for workflow events; it is a wake-up only, and every consumer must be correct with it disabled
 
+### Monty upgrades (`run_code` add-on)
+
+- **Every Monty version bump must recheck the Python subset told to models**: `contrib/kruxiaflow-monty/src/run_code/subset.rs`, `AVAILABLE_MODULES`, and "What Python is available" in `docs/run-code.md`
+- The build enforces it: `SUBSET_CHECKED_FOR` must equal `MONTY_VERSION`, or the add-on does not compile
+- **Never just edit `SUBSET_CHECKED_FOR` to make the build pass.** Run each claim through `run_code` on the new binary first, and run the integration tests against it (checklist in `contrib/kruxiaflow-monty/README.md`, "Upgrading Monty")
+
 ### Configuration
 
 - **Environment variables and CLI parameters only** - no .env files, TOML, or config files

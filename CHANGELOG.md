@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dockerfile and CI job, so the engine's binary, image and toolchain are
   unchanged. Steps name `worker: monty`. Examples 16a and 16b and the guide
   ([docs/run-code.md](docs/run-code.md)) show it.
+  - **`python_subset`** in the contract and the MCP guide: the Python Monty
+    accepts, written for the model that writes the code. It says what works,
+    what fails and what to write instead (no `yield`, `del`, `super()`,
+    `@property` or custom exceptions; `__lt__`/`__len__` are never called),
+    and what differs from CPython. Its `prompt` field is ready to paste into
+    an `llm_prompt` step. Every claim was checked through `run_code` on
+    Monty 1.7.0, and the build fails when Monty is bumped until it is
+    rechecked.
+  - 21 standard-library modules, now including `bisect`, `copy`,
+    `fnmatch`, `unicodedata` and `binascii`.
+  - With `type_check` on, the type checker's memory counts against
+    `max_memory` (Monty 1.7): keep it at 16 MB or more.
 - **The MCP server can advertise sandboxed `run_code` from an add-on.**
   `--mcp-run-code-contract` (`KRUXIAFLOW_MCP_RUN_CODE_CONTRACT`) points the
   server at the contract the kruxiaflow-monty add-on writes. With it,

@@ -18,6 +18,7 @@
 mod capabilities;
 mod config;
 mod convert;
+mod subset;
 
 pub use config::{MONTY_VERSION, MontyConfig};
 
@@ -53,6 +54,7 @@ const MAX_VALUE_BYTES: usize = 1024 * 1024;
 /// Standard-library modules built into Monty 1.7 that `run_code` documents
 /// as available (an integration test imports each one). Imports of anything else
 /// suspend to the host and are refused with `ModuleNotFoundError`.
+/// Recheck on every Monty bump, with the rest of the subset in `subset.rs`.
 pub const AVAILABLE_MODULES: &[&str] = &[
     "json",
     "re",
@@ -61,6 +63,7 @@ pub const AVAILABLE_MODULES: &[&str] = &[
     "csv",
     "math",
     "statistics",
+    "bisect",
     "collections",
     "itertools",
     "functools",
@@ -70,6 +73,10 @@ pub const AVAILABLE_MODULES: &[&str] = &[
     "tomllib",
     "typing",
     "dataclasses",
+    "copy",
+    "fnmatch",
+    "unicodedata",
+    "binascii",
 ];
 
 /// Python keywords: not usable as input names
@@ -901,8 +908,10 @@ pub fn contract(config: &MontyConfig, worker: &str) -> Value {
             "No filesystem, network or environment access",
             "A single surrounding Markdown code fence is stripped, so an llm_prompt step's result.content can be passed straight in as `code`",
             "Limits in `limits` may be lower than the ceilings, never higher; unknown parameters are rejected",
-            "The Python subset has no generators (yield), del, @property, or user-defined exception classes",
+            "The Python is a subset: see python_subset for what fails and what to write instead, and put python_subset.prompt in the prompt of any model that writes this code",
+            "With type_check on (the default) the type checker's memory counts against max_memory: about 4 MB for a small program, more for code using decimal or datetime; keep max_memory at 16 MB or more",
         ],
+        "python_subset": subset::python_subset(),
         "result": {
             "ok": "true when the code finished and returned a JSON-compatible value",
             "value": "the code's result (when ok)",

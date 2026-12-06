@@ -103,7 +103,7 @@ async fn test_rule_with_inputs_capabilities_and_run_record() {
                      {'flagged': flagged, 'at': now()}",
             "inputs": {"orders": [{"id": "A1", "total": 612.5}, {"id": "A2", "total": 80}]},
             "capabilities": ["log", "now"],
-            "limits": {"max_feed_duration_secs": 1, "max_memory": 8000000},
+            "limits": {"max_feed_duration_secs": 1, "max_memory": 16000000},
         }),
     )
     .await;
@@ -114,7 +114,7 @@ async fn test_rule_with_inputs_capabilities_and_run_record() {
 
     let run = &result["run"];
     assert_eq!(run["limits"]["max_feed_duration_secs"], json!(1.0));
-    assert_eq!(run["limits"]["max_memory"], json!(8000000));
+    assert_eq!(run["limits"]["max_memory"], json!(16000000));
     assert_eq!(run["capabilities"]["granted"], json!(["log", "now"]));
     assert_eq!(run["capabilities"]["called"], json!({"log": 1, "now": 1}));
     assert_eq!(run["consumed"]["host_calls"], json!(2));

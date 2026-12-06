@@ -95,13 +95,13 @@ The limits are **ceilings**: a workflow may ask for less, never more, and a requ
       max_total_sleep_secs: 1
 ```
 
-| Parameter      | Required | Meaning                                                                                                                                                                                                                                        |
-|----------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `code`         | yes      | Python source. If the whole text is wrapped in one Markdown code fence (```` ```python … ``` ````), the fence is stripped, so an LLM's reply can be passed straight through. The value of the last line, if it is an expression, is the result |
-| `inputs`       | no       | JSON object. Each key must be a Python identifier and becomes a global in the code                                                                                                                                                             |
-| `capabilities` | no       | Names of host functions the code may call (see [Capabilities](#capabilities)). An unknown name is a configuration error                                                                                                                        |
-| `type_check`   | no       | Type-check the code against the inputs and the granted capabilities' signatures before running it (default `true`). Wrong calls then fail before anything runs                                                                                 |
-| `limits`       | no       | Per-run limits. A missing limit takes the worker's ceiling                                                                                                                                                                                     |
+| Parameter      | Required | Meaning                                                                                                                                                                                                                                                         |
+|----------------|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `code`         | yes      | Python source. If the whole text is wrapped in one Markdown code fence (```` ```python … ``` ````), the fence is stripped, so an LLM's reply can be passed straight through. The value of the last line, if it is an expression, is the result                  |
+| `inputs`       | no       | JSON object. Each key must be a Python identifier and becomes a global in the code                                                                                                                                                                              |
+| `capabilities` | no       | Names of host functions the code may call (see [Capabilities](#capabilities)). An unknown name is a configuration error                                                                                                                                         |
+| `type_check`   | no       | Type-check the code against the inputs and the granted capabilities' signatures before running it (default `true`). Wrong calls then fail before anything runs. Since Monty 1.7 the type checker's memory counts against `max_memory`: keep it at 16 MB or more |
+| `limits`       | no       | Per-run limits. A missing limit takes the worker's ceiling                                                                                                                                                                                                      |
 
 Unknown parameters, including a misspelled limit, are rejected. (Activity `settings` accept any key, so limits live in `parameters`, where a typo is caught.)
 
@@ -172,13 +172,28 @@ These are side-effect free. Capabilities that call models (metered against the w
 
 ## What Python is available
 
-Monty implements a subset of Python 3.14: functions, closures, lambdas, comprehensions, `try`/`except`, `match`, f-strings, simple classes and `@dataclass`, and `async`/`await`. Generators (`yield`), `del`, `@property`, user-defined exception classes and third-party packages are not available.
+Monty implements a subset of Python 3.14, and a model that has not been told so writes ordinary Python that fails. The contract's `python_subset` (from `get_run_code_contract`, and in the authoring guide's `sandboxed_code` section) is the subset written for the model: what works, what fails with what to write instead, and what differs from CPython. Its `prompt` field is one block of text ready to paste into the prompt of an `llm_prompt` step that writes `run_code` code. Every claim in it was checked by running it through `run_code` on the pinned Monty version, recorded as `checked_for_monty`.
 
-Standard-library modules available in Monty 1.7 (an integration test imports each one): `json`, `re`, `datetime`, `decimal`, `csv`, `math`, `statistics`, `collections`, `itertools`, `functools`, `hashlib`, `base64`, `random`, `tomllib`, `typing`, `dataclasses`.
+In short (Monty 1.7):
 
-Not available: `enum`, `contextlib`, `io`, `logging`, `uuid`, `urllib`, and everything else. Importing one raises `ModuleNotFoundError` with the list above, so a model can adapt.
+- **Works:** functions, closures, lambdas, decorators on functions and classes, classes with `__init__`, methods and class variables, inheritance from your own classes, `@dataclass`, comprehensions, `match`, `:=`, f-strings, `try`/`except`/`raise ... from`, `async`/`await`, `from x import *`.
+- **Fails, with what to write instead:**
+  - `yield`: return a list.
+  - `del`: use `pop()`.
+  - `super()`: call `Base.__init__(self, ...)`.
+  - `@property` / `@staticmethod` / `@classmethod`: use plain methods.
+  - Subclassing built-in types, including `Exception`, so no custom exceptions: raise a built-in exception with a message, or call `fail()`.
+  - `__lt__` and `__len__` are never called, so `sorted()` on your own objects fails: sort with `key=`.
+  - `dataclasses.asdict`: build the dict by hand.
+  - `async with` / `async for`: await inside an ordinary loop.
+  - Files, network and environment: take data from inputs and capabilities.
+- **Differs:** modules implement only part of CPython's API (`str.format_map` is missing, for example); `enumerate`, `zip` and `reversed` are eager; `re` is not CPython's engine; only the UTF-8, ASCII, UTF-16 and UTF-32 codecs exist.
 
-When an LLM writes the code, tell it in the prompt which modules it may use and that the last line must be an expression with the result.
+Standard-library modules documented as available (each checked on Monty 1.7): `json`, `re`, `datetime`, `decimal`, `csv`, `math`, `collections`, `itertools`, `functools`, `hashlib`, `base64`, `random`, `tomllib`, `typing`, `dataclasses`, `statistics`, `bisect`, `copy`, `fnmatch`, `unicodedata`, `binascii`. Modules Monty lacks (`enum`, `contextlib`, `io`, `logging`, `uuid`, `urllib` and the rest) raise `ModuleNotFoundError` with this list, so a model can adapt. A few environment-facing or partial modules built into Monty (`asyncio`, `sys`, `time`, `os.path`, `pathlib`) import too, but are not documented as available.
+
+Monty's own record of every divergence is [`docs/limitations/`](https://github.com/pydantic/monty/blob/v1.7.0/docs/limitations/index.md) in its repository.
+
+> **When Monty is upgraded, this section and `python_subset` must be rechecked.** The build enforces it: `SUBSET_CHECKED_FOR` in `contrib/kruxiaflow-monty/src/run_code/subset.rs` must equal `MONTY_VERSION`, or the add-on does not compile. The steps are at the top of that file, and in the add-on's [README](../contrib/kruxiaflow-monty/README.md#upgrading-monty).
 
 ## Writing `run_code` steps through MCP
 

@@ -585,6 +585,7 @@ fn run_code_guide_section(contract: &serde_json::Value) -> serde_json::Value {
         "description": "run_code runs Python that an LLM wrote, safely. Use it for model-written business rules, transforms and glue code. Use the python worker's script activity only for trusted, developer-written code: it is not sandboxed.",
         "rules": contract["rules"].clone(),
         "available_modules": contract["available_modules"].clone(),
+        "python_subset": contract["python_subset"].clone(),
         "capabilities": contract["capabilities"].clone(),
         "limit_ceilings": contract["limit_ceilings"].clone(),
         "error_kinds": contract["error_kinds"].clone(),
@@ -1029,12 +1030,13 @@ mod tests {
         serde_json::json!({
             "activity": "monty.run_code",
             "worker": "monty",
-            "monty_version": "1.6.0",
+            "monty_version": "1.7.0",
             "capabilities": [
                 {"name": "log", "stub": "def log(message: str) -> None: ..."},
                 {"name": "now", "stub": "def now() -> str: ..."}
             ],
             "available_modules": ["json", "re"],
+            "python_subset": {"checked_for_monty": "1.7.0", "prompt": "Write Python for a restricted sandbox"},
             "limit_ceilings": {"max_memory": 1000},
             "rules": ["The last line's value is the result"],
             "result": {"ok": "...", "value": "...", "error": "...", "run": "..."},
@@ -1116,6 +1118,7 @@ mod tests {
         assert_eq!(section["available_modules"], contract["available_modules"]);
         assert_eq!(section["capabilities"], contract["capabilities"]);
         assert_eq!(section["rules"], contract["rules"]);
+        assert_eq!(section["python_subset"], contract["python_subset"]);
         assert!(
             section["safety"]
                 .as_str()

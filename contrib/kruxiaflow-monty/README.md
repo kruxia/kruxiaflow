@@ -93,3 +93,13 @@ KRUXIAFLOW_MONTY_BINARY=$HOME/.cargo/bin/monty DATABASE_URL=postgres://... cargo
 - CI runs all of it in the `Monty add-on (run_code)` job.
 
 Keep `MONTY_VERSION` in step in three places: `src/run_code/config.rs`, this directory's `Dockerfile`, and the CI job. The `monty-pool` and `monty-types` pins in `Cargo.toml` must match it.
+
+## Upgrading Monty
+
+**Every Monty bump must recheck the Python subset told to models.** `src/run_code/subset.rs` holds what works, what fails (with what to write instead) and what differs from CPython, served to models as the contract's `python_subset`. The build fails until `SUBSET_CHECKED_FOR` in that file equals `MONTY_VERSION`. Don't just edit the constant. Instead:
+
+1. Read Monty's release notes and its `docs/limitations/` at the new tag.
+2. Run each WORKS / FAILS / DIFFERS claim in `subset.rs`, and every module in `AVAILABLE_MODULES`, through `run_code` on the new binary, and fix what changed.
+3. Run the integration tests against the new binary (`KRUXIAFLOW_MONTY_BINARY=...`). Release notes miss behaviour changes: in 1.7.0 the type checker's memory began counting against `max_memory`, which only a test showed.
+4. Update "What Python is available" in [docs/run-code.md](../../docs/run-code.md).
+5. Set `SUBSET_CHECKED_FOR` to the new version.

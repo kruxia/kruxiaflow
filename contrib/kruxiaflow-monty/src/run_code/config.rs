@@ -8,7 +8,11 @@ use std::time::Duration;
 /// Monty version this build is pinned to. The `monty` worker binary must
 /// report the same version; the wire protocol between the pool and its
 /// workers is not guaranteed across versions. Keep in step with the
-/// `=x.y.z` pins in `worker/Cargo.toml`.
+/// `=x.y.z` pins in this crate's `Cargo.toml`.
+///
+/// !!! Changing this breaks the build until the Python subset told to models
+/// (`subset.rs`) is rechecked on the new version: follow the steps at the
+/// top of that file. !!!
 pub const MONTY_VERSION: &str = "1.7.0";
 
 /// Ceiling on host calls per run (Monty's own default).
