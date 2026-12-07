@@ -1,0 +1,36 @@
+name: Jukebox
+kind: simple
+picture: >
+  A jukebox takes a coin and looks up the record's price. The record asked for costs more than the coin, so
+  the jukebox refuses it before the needle drops, and plays its free house
+  tune instead. The request is marked as the part that failed.
+edge: >
+  A clinic's kiosk asks a cloud model for a summary, but the shift's budget
+  can't cover the estimate. The engine refuses the call before it is made,
+  and the kiosk prints the standard leaflet instead.
+functions:
+  - an llm_prompt refused on its cost estimate, before it is scheduled
+  - a step on the failure branch of a budget refusal ("{{ request.status == 'failed' }}")
+  - a workflow that ends failed after its failure was picked up
+trap:
+  issue: 79
+  broken_looks_like: >
+    The refusal marks the request failed in place, in a pass that has
+    already chosen what to schedule. No event follows to start another
+    pass, so the house tune is never scheduled and the workflow stays
+    running until the run's timeout.
+runs:
+  - name: the coin is short
+    timeout_seconds: 10
+    expect:
+      status: failed
+      steps:
+        price_list: { status: completed, runs: 1 }
+        request: { status: failed, runs: 0 }
+        house_tune: { status: completed, runs: 1 }
+      outputs:
+        - step: house_tune
+          output: echo
+          equals:
+            tune: house tune
+            request: failed
