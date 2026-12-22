@@ -2,7 +2,7 @@ use super::outputs::ActivityOutputDefinition;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Workflow definition (user-provided, without version)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,26 +21,26 @@ pub struct WorkflowDefinition {
 impl WorkflowDefinition {
     /// Parse workflow definition from YAML string
     ///
-    /// A key under `settings` that is not a setting is refused (see
-    /// `WrittenSettings`).
+    /// A key that a definition does not have is refused, wherever it is
+    /// written outside an activity's `parameters` (see `unknown_keys`).
     pub fn from_yaml(yaml: &str) -> Result<Self, ValidationError> {
         let parse_error = |e| ValidationError::SingleError(format!("Failed to parse YAML: {}", e));
         let definition: WorkflowDefinition = serde_yaml::from_str(yaml).map_err(parse_error)?;
-        let written: WrittenSettings = serde_yaml::from_str(yaml).map_err(parse_error)?;
+        let source: serde_json::Value = serde_yaml::from_str(yaml).map_err(parse_error)?;
 
-        definition.checked(written.unknown_keys())
+        definition.checked(unknown_keys(&source))
     }
 
     /// Parse workflow definition from JSON string
     ///
-    /// A key under `settings` that is not a setting is refused (see
-    /// `WrittenSettings`).
+    /// A key that a definition does not have is refused, wherever it is
+    /// written outside an activity's `parameters` (see `unknown_keys`).
     pub fn from_json(json: &str) -> Result<Self, ValidationError> {
         let parse_error = |e| ValidationError::SingleError(format!("Failed to parse JSON: {}", e));
         let definition: WorkflowDefinition = serde_json::from_str(json).map_err(parse_error)?;
-        let written: WrittenSettings = serde_json::from_str(json).map_err(parse_error)?;
+        let source: serde_json::Value = serde_json::from_str(json).map_err(parse_error)?;
 
-        definition.checked(written.unknown_keys())
+        definition.checked(unknown_keys(&source))
     }
 
     /// Validate and normalize a definition just parsed. `errors` are those
@@ -781,7 +781,9 @@ impl<'de> Deserialize<'de> for ActivityRelationship {
             // Simple string: "activity_key"
             Simple(String),
             // Full object: {activity_key: "key", conditions: [...], is_back_edge: bool}
-            // is_back_edge is computed during validation and stored in the database
+            // is_back_edge is computed during validation and stored in the database.
+            // Its keys are also listed in RELATIONSHIP_KEYS: a key added here
+            // and not there is refused in a definition's source
             Full {
                 activity_key: String,
                 #[serde(alias = "condition")]
@@ -844,120 +846,230 @@ pub struct WorkflowSettings {
     pub budget: Option<BudgetSettings>,
 }
 
-/// The `settings` of a definition as its source writes them, key by key.
+/// Keys of a dependency written as a map. `ActivityRelationship` reads them
+/// through a helper of its own, so they are listed here: keep the two in step.
+const RELATIONSHIP_KEYS: &[&str] = &["activity_key", "conditions", "condition", "is_back_edge"];
+
+/// Keys of an output written as a map (see `ActivityOutputDefinition`, which
+/// also reads them through a helper of its own).
+const OUTPUT_KEYS: &[&str] = &["name", "type"];
+
+/// Keys the server works out for itself. A source may carry them, as an
+/// exported definition does, and they are computed again; they are not
+/// offered as keys to write.
+const COMPUTED_KEYS: &[&str] = &["is_loop_activity", "is_back_edge"];
+
+/// An error for every key in a definition's source that a definition does
+/// not have.
 ///
-/// Reading a definition into [`WorkflowSettings`] and [`ActivitySettings`]
-/// drops every key they don't have, so a definition that asks for something
-/// Kruxia Flow will not do (`max_retries` on an activity, `timeout` for
-/// `timeout_seconds`) would be accepted in silence (#87). The source is read
-/// a second time into this, only to find those keys, and
+/// Reading a definition into its structs drops every key they don't have, so
+/// a definition that asks for something Kruxia Flow will not do
+/// (`max_retries` on an activity, `timeout` for `timeout_seconds`, a
+/// misspelt `depends_on`) would be accepted in silence (#87). The source is
+/// read a second time, as plain JSON, only to find those keys, and
 /// [`WorkflowDefinition::from_yaml`] and [`WorkflowDefinition::from_json`]
-/// refuse a definition that has any.
+/// refuse a definition that has any. An activity's `parameters` are its
+/// activity's business and are not looked at.
+///
+/// `streaming` under an activity's settings is refused with them: the
+/// orchestrator fills that field in from the activity's own `streaming`, so
+/// one written there would do nothing.
 ///
 /// This is done when a definition is parsed from its source and not with
 /// `deny_unknown_fields`, which would also apply to stored definitions and
 /// queued activities: those must stay readable by a version that has a
-/// setting fewer.
-#[derive(Deserialize)]
-struct WrittenSettings {
-    #[serde(default)]
-    settings: Option<BTreeMap<String, serde_json::Value>>,
+/// key fewer.
+fn unknown_keys(source: &serde_json::Value) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
 
-    #[serde(default)]
-    activities: Vec<WrittenActivitySettings>,
-}
+    let activity_keys = field_names::<ActivityDefinition>();
+    let activity_settings_keys: Vec<&str> = field_names::<ActivitySettings>()
+        .iter()
+        .copied()
+        .filter(|key| *key != "streaming")
+        .collect();
 
-#[derive(Deserialize)]
-struct WrittenActivitySettings {
-    key: String,
-
-    #[serde(default)]
-    settings: Option<BTreeMap<String, serde_json::Value>>,
-}
-
-impl WrittenSettings {
-    /// An error for every key under `settings` that is not a setting, in the
-    /// workflow's settings, each activity's, and the maps inside them
-    fn unknown_keys(&self) -> ValidationErrors {
-        let mut errors = ValidationErrors::new();
-
-        if let Some(settings) = &self.settings {
-            refuse_unknown_keys(
-                &mut errors,
-                "settings",
-                "a workflow's settings",
-                settings,
-                field_names::<WorkflowSettings>(),
-                &[("budget", field_names::<BudgetSettings>())],
-            );
+    let no_hint = |_: &str| None;
+    let in_definition = |key: &str| match key {
+        "version" | "created_at" => Some(
+            "The server gives a definition its version and creation time when it is \
+             deployed: leave them out"
+                .to_string(),
+        ),
+        "description" => Some(
+            "A definition has no description, and one written here was never kept: \
+             make it a comment"
+                .to_string(),
+        ),
+        _ => None,
+    };
+    let in_activity = |key: &str| {
+        (key == "max_retries" || activity_settings_keys.contains(&key)).then(|| {
+            if key == "max_retries" {
+                MAX_RETRIES_HINT.to_string()
+            } else {
+                format!("`{}` belongs under the activity's `settings`", key)
+            }
+        })
+    };
+    let in_activity_settings = |key: &str| {
+        if key == "max_retries" {
+            Some(MAX_RETRIES_HINT.to_string())
+        } else if activity_keys.contains(&key) {
+            Some(format!(
+                "`{}` is set on the activity itself, beside `settings`",
+                key
+            ))
+        } else {
+            None
         }
+    };
 
-        for activity in &self.activities {
-            if let Some(settings) = &activity.settings {
+    refuse_unknown_keys(
+        &mut errors,
+        "definition",
+        "a workflow definition",
+        Some(source),
+        field_names::<WorkflowDefinition>(),
+        &in_definition,
+    );
+    let settings = source.get("settings");
+    refuse_unknown_keys(
+        &mut errors,
+        "settings",
+        "a workflow's settings",
+        settings,
+        field_names::<WorkflowSettings>(),
+        &no_hint,
+    );
+    refuse_unknown_keys(
+        &mut errors,
+        "settings.budget",
+        "`budget`",
+        settings.and_then(|s| s.get("budget")),
+        field_names::<BudgetSettings>(),
+        &no_hint,
+    );
+
+    let entries = |of: &serde_json::Value, list: &str| -> Vec<serde_json::Value> {
+        of.get(list)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for activity in entries(source, "activities") {
+        let key = activity
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        let field = format!("activity.{}", key);
+
+        refuse_unknown_keys(
+            &mut errors,
+            &field,
+            "an activity",
+            Some(&activity),
+            activity_keys,
+            &in_activity,
+        );
+        refuse_unknown_keys(
+            &mut errors,
+            &format!("{}.streaming", field),
+            "`streaming`",
+            activity.get("streaming"),
+            field_names::<StreamingOptions>(),
+            &no_hint,
+        );
+        for list in ["depends_on", "dependency_of"] {
+            for relationship in entries(&activity, list) {
                 refuse_unknown_keys(
                     &mut errors,
-                    &format!("activity.{}.settings", activity.key),
-                    "an activity's settings",
-                    settings,
-                    field_names::<ActivitySettings>(),
-                    &[
-                        ("retry", field_names::<RetryPolicy>()),
-                        ("budget", field_names::<BudgetSettings>()),
-                        ("wait_for_signal", field_names::<WaitForSignalSettings>()),
-                        ("streaming", field_names::<StreamingOptions>()),
-                    ],
+                    &format!("{}.{}", field, list),
+                    &format!("an entry of `{}`", list),
+                    Some(&relationship),
+                    RELATIONSHIP_KEYS,
+                    &no_hint,
                 );
             }
         }
+        for output in entries(&activity, "outputs") {
+            refuse_unknown_keys(
+                &mut errors,
+                &format!("{}.outputs", field),
+                "an output",
+                Some(&output),
+                OUTPUT_KEYS,
+                &no_hint,
+            );
+        }
 
-        errors
+        let settings = activity.get("settings");
+        refuse_unknown_keys(
+            &mut errors,
+            &format!("{}.settings", field),
+            "an activity's settings",
+            settings,
+            &activity_settings_keys,
+            &in_activity_settings,
+        );
+        for (name, known) in [
+            ("retry", field_names::<RetryPolicy>()),
+            ("budget", field_names::<BudgetSettings>()),
+            ("wait_for_signal", field_names::<WaitForSignalSettings>()),
+        ] {
+            refuse_unknown_keys(
+                &mut errors,
+                &format!("{}.settings.{}", field, name),
+                &format!("`{}`", name),
+                settings.and_then(|s| s.get(name)),
+                known,
+                &no_hint,
+            );
+        }
     }
+
+    errors
 }
 
-/// Add an error to `errors`, under `field`, for each key of `written` that is
-/// not one of `known`, and for each unknown key of the maps in `written`
-/// that `nested` gives the keys of.
+/// Said where `max_retries` is written on an activity: it is a setting of
+/// the workflow, and the likeliest key to be put in the wrong place
+const MAX_RETRIES_HINT: &str = "An activity's tries are set with \
+    `settings: {retry: {max_attempts: N}}`, and `max_retries` in the workflow's \
+    settings is the default for activities without `retry`";
+
+/// Add an error to `errors`, under `field`, for each key of the map `written`
+/// that is not one of `known`. `what` says what the map is, and `hint` may
+/// add where a key that is known elsewhere belongs. Nothing is added when
+/// `written` is absent or not a map: a shorthand (`streaming: true`, a
+/// dependency given as a key) has no keys.
 fn refuse_unknown_keys(
     errors: &mut ValidationErrors,
     field: &str,
     what: &str,
-    written: &BTreeMap<String, serde_json::Value>,
+    written: Option<&serde_json::Value>,
     known: &[&str],
-    nested: &[(&str, &[&str])],
+    hint: &dyn Fn(&str) -> Option<String>,
 ) {
-    let mut refuse = |field: &str, what: &str, key: &str, known: &[&str]| {
+    let Some(written) = written.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    for key in written.keys().filter(|key| !known.contains(&key.as_str())) {
+        let offered: Vec<&str> = known
+            .iter()
+            .copied()
+            .filter(|key| !COMPUTED_KEYS.contains(key))
+            .collect();
         let mut message = format!(
             "Unknown key '{}' in {}. The keys it can have are: {}",
             key,
             what,
-            known.join(", ")
+            offered.join(", ")
         );
-        if key == "max_retries" {
-            message.push_str(
-                ". An activity's tries are set with `retry: {max_attempts: N}`, \
-                 and `max_retries` in the workflow's settings is the default \
-                 for activities without `retry`",
-            );
+        if let Some(hint) = hint(key) {
+            message.push_str(". ");
+            message.push_str(&hint);
         }
         errors.add(field, &message);
-    };
-
-    for (key, value) in written {
-        if !known.contains(&key.as_str()) {
-            refuse(field, what, key, known);
-            continue;
-        }
-        let keys_inside = nested.iter().find(|(name, _)| name == key);
-        if let (Some((_, known)), Some(inside)) = (keys_inside, value.as_object()) {
-            for key_inside in inside.keys().filter(|k| !known.contains(&k.as_str())) {
-                refuse(
-                    &format!("{}.{}", field, key),
-                    &format!("`{}`", key),
-                    key_inside,
-                    known,
-                );
-            }
-        }
     }
 }
 
@@ -1043,7 +1155,10 @@ pub struct ActivitySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_for_signal: Option<WaitForSignalSettings>,
 
-    /// Token streaming configuration, copied from ActivityDefinition at scheduling time
+    /// Token streaming configuration, copied from ActivityDefinition at
+    /// scheduling time. Not a setting a definition can give: one written
+    /// here would be overwritten, so a definition's source that has it is
+    /// refused (see `unknown_keys`), and `streaming` is set on the activity
     #[serde(default, skip_serializing_if = "StreamingConfig::is_disabled")]
     pub streaming: StreamingConfig,
 }
@@ -3741,7 +3856,7 @@ activities:
     worker: std
     outputs:
       - name: result
-        output_type: value
+        type: value
 "#;
         let def = WorkflowDefinition::from_yaml(yaml).unwrap();
         let outputs = def.activities[0].output_definitions.as_ref().unwrap();

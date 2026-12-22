@@ -118,7 +118,7 @@ async fn test_deploy_workflow_definition(pool: PgPool) {
             {
                 "key": "step1",
                 "worker": "test",
-                "name": "test_activity"
+                "activity_name": "test_activity"
             }
         ]
     });
@@ -653,11 +653,11 @@ async fn test_deploy_complex_workflow_with_dependencies(pool: PgPool) {
             {
                 "key": "validate_payment",
                 "worker": "payments",
-                "name": "validate_card",
+                "activity_name": "validate_card",
                 "parameters": {
                     "card_token": "{{ARG.card_token}}"
                 },
-                "following": [
+                "dependency_of": [
                     {
                         "activity_key": "authorize_card",
                         "conditions": ["{{validate_payment.valid}} == true"]
@@ -667,11 +667,11 @@ async fn test_deploy_complex_workflow_with_dependencies(pool: PgPool) {
             {
                 "key": "authorize_card",
                 "worker": "payments",
-                "name": "authorize",
+                "activity_name": "authorize",
                 "parameters": {
                     "amount": "{{ARG.amount}}"
                 },
-                "following": [
+                "dependency_of": [
                     {
                         "activity_key": "capture_payment"
                     }
@@ -680,7 +680,7 @@ async fn test_deploy_complex_workflow_with_dependencies(pool: PgPool) {
             {
                 "key": "capture_payment",
                 "worker": "payments",
-                "name": "capture",
+                "activity_name": "capture",
                 "parameters": {
                     "authorization_id": "{{authorize_card.authorization_id}}"
                 }

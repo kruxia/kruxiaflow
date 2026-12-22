@@ -117,13 +117,13 @@ async fn deploy_test_workflow(server: &TestServer, token: &str, name: &str) -> S
                 {
                     "key": "step1",
                     "worker": "test",
-                    "name": "echo",
+                    "activity_name": "echo",
                     "parameters": {}
                 },
                 {
                     "key": "step2",
                     "worker": "test",
-                    "name": "echo",
+                    "activity_name": "echo",
                     "parameters": {},
                     "depends_on": ["step1"]
                 }

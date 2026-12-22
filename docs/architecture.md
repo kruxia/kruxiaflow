@@ -1153,15 +1153,14 @@ CREATE TABLE workflow_artifacts (
 **Complete ETL Example Using Artifacts**:
 
 ```yaml
-workflow: data_pipeline
-version: "1.0"
-description: "ETL pipeline with large file handling via artifacts"
+name: data_pipeline
+# ETL pipeline with large file handling via artifacts
 
 activities:
   # Step 1: Extract - Download large CSV from external source
   - key: extract_data
     worker: data
-    name: download_file
+    activity_name: download_file
     parameters:
       source_url: "{{ARG.source_url}}"
       artifact_key: "raw_data.csv"
@@ -1175,7 +1174,7 @@ activities:
   # Step 2: Transform - Process the data
   - key: transform_data
     worker: data
-    name: transform_csv
+    activity_name: transform_csv
     parameters:
       # Use artifact reference, not inline data
       input_file: "{{ARTIFACT.extract_data.artifact_ref}}"
@@ -1191,7 +1190,7 @@ activities:
   # Step 3: Validate - Check data quality
   - key: validate_data
     worker: data
-    name: validate_csv
+    activity_name: validate_csv
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       validation_rules: "{{ARG.validation_rules}}"
@@ -1207,7 +1206,7 @@ activities:
   # Step 4: Load - Upload to destination
   - key: load_data
     worker: data
-    name: upload_file
+    activity_name: upload_file
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       destination: "{{ARG.destination_url}}"
@@ -3851,31 +3850,31 @@ Declarative workflow definitions covering 70-80% of use cases. Activities are de
 
 ```yaml
 name: payment_processing
-description: Process payment with validation and authorization
+# Process payment with validation and authorization
 
 activities:
-  validate_payment:
-    activity: validate_card
+  - key: validate_payment
     worker: payments  # Optional - defaults to "std"
+    activity_name: validate_card
     parameters:
       card_token: "{{INPUT.card_token}}"
     outputs:
       - valid
       - reason
 
-  authorize_card:
-    activity: authorize
+  - key: authorize_card
     worker: payments
+    activity_name: authorize
     parameters:
       card_token: "{{INPUT.card_token}}"
-      authorization_id: "{{validate_payment.authorization_id}}"
     depends_on:
-      - validate_payment:
-          condition: "{{validate_payment.valid}} == true"
+      - activity_key: validate_payment
+        conditions:
+          - "{{validate_payment.valid == true}}"
 
-  capture_payment:
-    activity: capture
+  - key: capture_payment
     worker: payments
+    activity_name: capture
     depends_on:
       - authorize_card
 ```
@@ -3921,15 +3920,22 @@ activities:
   (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
 - `budget`: Workflow-level cost limit (`limit`, `action`)
 
-**Unknown settings are refused.** A key under `settings` that is not one of
-those above (for an activity also `cache`, `cache_ttl`, `iteration_limit`,
-`wait_for_signal` and `streaming`), or a key inside `retry`, `budget`,
-`wait_for_signal` or `streaming` that they don't have, fails the deployment
-with a 422 that names the key and the keys that exist: `timeout` written for
-`timeout_seconds`, or `max_retries` on an activity, would otherwise be
-dropped and the definition accepted. The check is made on the source of a
-definition as it is deployed (`WorkflowDefinition::from_yaml` /
-`from_json`), not when a stored definition is read.
+**Unknown keys are refused.** A definition has the keys `name`, `activities`
+and `settings`. An activity has `key`, `worker`, `activity_name`,
+`parameters`, `outputs`, `depends_on`, `dependency_of`, `settings`,
+`iteration_scoped`, `iteration_limit` and `streaming`; its settings are those
+above with `cache`, `cache_ttl`, `iteration_limit` and `wait_for_signal`. A
+key that is not one of these, or a key that `retry`, `budget`,
+`wait_for_signal`, an entry of `depends_on` or an output doesn't have, fails
+the deployment with a 422 that names the key and the keys that exist. A
+misspelt `depends_on`, `timeout` written for `timeout_seconds`, `max_retries`
+on an activity or a `description` would otherwise be dropped and the
+definition accepted. Only an activity's `parameters` are left to the
+activity. `streaming` is set on the activity and is refused under its
+`settings`, where the orchestrator would overwrite it. The check is made on
+the source of a definition as it is deployed
+(`WorkflowDefinition::from_yaml` / `from_json`), not when a stored
+definition is read, so stored definitions stay readable.
 
 **Iterative Workflows (Loops)**:
 - Loop detection via back-edges in dependency graph

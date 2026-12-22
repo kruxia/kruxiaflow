@@ -292,7 +292,7 @@ impl GetWorkflowAuthoringGuide {
                      before choosing a model, and estimate_workflow_cost before \
                      submitting with a budget.",
             "yaml_structure": {
-                "description": "Top-level structure of a workflow definition file",
+                "description": "Top-level structure of a workflow definition file. A definition has only the keys described here: any other key (a description, a version, a misspelt key) is refused when the workflow is validated or deployed, with the keys that exist. Only an activity's parameters are free-form. Put a description in a YAML comment",
                 "required_fields": {
                     "name": "Unique workflow identifier (lowercase letters, digits, hyphens, underscores)",
                     "activities": "LIST of activity definitions (at least one required). Each entry carries its unique identifier in the 'key' field — a map keyed by activity name is NOT accepted."
@@ -303,7 +303,7 @@ impl GetWorkflowAuthoringGuide {
                     "parameters": "Key-value map passed to the activity at runtime. Supports template expressions.",
                     "depends_on": "List of activity keys that must complete before this one starts. Each entry can be a plain key or {activity_key, conditions}.",
                     "dependency_of": "Inverse of depends_on — declares that other activities depend on this one. Normalised to depends_on internally.",
-                    "settings": "Per-activity settings: retry, timeout_seconds, budget, cache, delay / scheduled_for, wait_for_signal, iteration_limit (see settings_configuration). An unknown key, here or inside retry, budget or wait_for_signal, is refused when the workflow is deployed, with the keys that exist",
+                    "settings": "Per-activity settings: retry, timeout_seconds, budget, cache, delay / scheduled_for, wait_for_signal, iteration_limit (see settings_configuration). streaming is not a setting: it goes on the activity",
                     "outputs": "Optional: declare the activity's outputs, e.g. [{name: report, type: file}] to keep a file it writes as a workflow file",
                     "iteration_scoped": "If true, outputs are stored per-loop iteration (default: false)",
                     "iteration_limit": "Max loop iterations (also accepted under settings). At the limit the loop stops: the activity is not run again, and nothing fails",
@@ -1159,10 +1159,9 @@ mod tests {
     }
 
     /// Activity-level keys and parameters in the guide's examples must be
-    /// real, and each example must give its activity's required parameters:
-    /// unknown activity-level keys are silently ignored (unknown keys under
-    /// settings are refused, #87), and `streaming` under settings is
-    /// overwritten by the activity-level field
+    /// real, and each example must give its activity's required parameters.
+    /// The parser refuses unknown keys and `streaming` under settings itself
+    /// (#87); the checks here say which example it was
     #[test]
     fn test_guide_examples_use_real_keys_and_parameters() {
         const ACTIVITY_KEYS: &[&str] = &[

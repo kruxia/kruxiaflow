@@ -206,16 +206,38 @@ Content-Type: application/json
         "url": "https://api.payment.com/authorize",
         "method": "POST"
       },
-      "depends_on": [
-        {"key": "validate_card"}
-      ],
-      "outputs": [
-        {"name": "auth_id", "type": "string"}
-      ]
+      "depends_on": ["validate_card"],
+      "outputs": ["auth_id"]
     }
   ]
 }
 ```
+
+A key that a definition does not have is refused with `422`, wherever it is
+written outside an activity's `parameters`: nothing in a definition is
+ignored. The error names the key and the keys that exist, under the place it
+was found:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Validation failed",
+    "details": {
+      "field_errors": {
+        "activity.authorize_payment.settings": [
+          "Unknown key 'timeout' in an activity's settings. The keys it can have are: timeout_seconds, retry, budget, cache, cache_ttl, iteration_limit, delay, scheduled_for, wait_for_signal"
+        ]
+      }
+    }
+  }
+}
+```
+
+A definition has no `description` (make it a comment), `streaming` is set on
+the activity and not under its `settings`, and `version` and `created_at`
+are the server's: leave them out of a definition taken from
+`GET /api/v1/workflow_definitions/:name`.
 
 **Response** (201 Created):
 ```json
