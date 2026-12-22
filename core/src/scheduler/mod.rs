@@ -90,8 +90,10 @@ pub struct WorkflowSchedule {
     /// None = resolve the latest definition version at fire time
     pub definition_version: Option<String>,
     pub input: Value,
-    /// Standard 5-field crontab (minute granularity) or 6-field with leading
-    /// seconds; mutually exclusive with `interval_seconds`
+    /// Standard 5-field crontab (minute granularity; day of the week 0 or 7
+    /// for Sunday, as in crontab) or 6-field with leading seconds (day of the
+    /// week 1 for Sunday to 7 for Saturday); mutually exclusive with
+    /// `interval_seconds`
     pub cron: Option<String>,
     /// IANA timezone for cron evaluation (default UTC); cron only
     pub timezone: Option<String>,
@@ -134,15 +136,116 @@ pub struct ScheduleUpdate {
     pub enabled: Option<bool>,
 }
 
-/// Normalize a crontab expression for the `cron` crate, which requires a
-/// seconds field: standard 5-field crontab gets "0 " prepended; 6/7-field
-/// expressions pass through unchanged.
-fn normalize_cron(expression: &str) -> String {
-    if expression.split_whitespace().count() == 5 {
-        format!("0 {}", expression)
-    } else {
-        expression.to_string()
+/// Days of the week as a five-field crontab numbers them: 0 is Sunday.
+const CRONTAB_DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/// Parse a schedule's cron expression.
+///
+/// The `cron` crate wants a seconds field and reads the day of the week its
+/// own way, so a standard five-field crontab expression gets `0 ` in front
+/// and its day of the week rewritten (see [`crontab_day_of_week`]). An
+/// expression with six or seven fields (leading seconds, optional year) is
+/// handed over as written, and its day of the week is read as the crate
+/// reads it: 1 is Sunday, 7 is Saturday.
+fn parse_cron(expression: &str) -> Result<cron::Schedule> {
+    let invalid = |reason: String| {
+        ScheduleError::Invalid(format!(
+            "Invalid cron expression '{}': {}",
+            expression, reason
+        ))
+    };
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    let normalized = match fields.as_slice() {
+        [minute, hour, day_of_month, month, day_of_week] => format!(
+            "0 {} {} {} {} {}",
+            minute,
+            hour,
+            day_of_month,
+            month,
+            crontab_day_of_week(day_of_week).map_err(invalid)?
+        ),
+        _ => expression.to_string(),
+    };
+    cron::Schedule::from_str(&normalized).map_err(|e| invalid(e.to_string()))
+}
+
+/// Rewrite the day-of-week field of a five-field crontab expression so that
+/// the `cron` crate reads it as crontab does (#86).
+///
+/// In crontab 0 and 7 are Sunday and 1 to 6 are Monday to Saturday. The
+/// crate numbers the days from 1 for Sunday to 7 for Saturday, so `1-5`
+/// handed over as written is Sunday to Thursday, and `0` is refused. Every
+/// day given as a number is rewritten as its name, which the crate reads as
+/// expected whatever its numbering: a single day, each day of a range (so
+/// `5-7`, Friday to Sunday, need not wrap), and a range or a day with a step
+/// (`1-5/2` is Monday, Wednesday, Friday; `3/2`, a step from a single day,
+/// counts from that day to Saturday, as the crate counts it). `*`, `?` and
+/// names are left as written.
+fn crontab_day_of_week(field: &str) -> std::result::Result<String, String> {
+    let day = |text: &str| -> Option<std::result::Result<usize, String>> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None; // `*`, `?` or a name
+        }
+        Some(match text.parse::<usize>() {
+            Ok(n) if n <= 7 => Ok(n),
+            _ => Err(format!(
+                "day of the week '{}' must be 0 to 7 (0 and 7 are Sunday) or a name",
+                text
+            )),
+        })
+    };
+
+    let mut items: Vec<String> = Vec::new();
+    for item in field.split(',') {
+        let (base, step) = match item.split_once('/') {
+            Some((base, step)) => (base, Some(step)),
+            None => (item, None),
+        };
+        // The days the item names by number, first to last. A single day with
+        // a step runs to Saturday (7 is Sunday there, the start of the week).
+        let (first, last) = match base.split_once('-') {
+            Some((first, last)) => match (day(first), day(last)) {
+                (Some(first), Some(last)) => (first?, last?),
+                // A range of names, or one the crate refuses
+                _ => {
+                    items.push(item.to_string());
+                    continue;
+                }
+            },
+            None => match (day(base), step) {
+                (Some(only), None) => {
+                    let only = only?;
+                    (only, only)
+                }
+                (Some(first), Some(_)) => (first? % 7, 6),
+                (None, _) => {
+                    items.push(item.to_string());
+                    continue;
+                }
+            },
+        };
+        if first > last {
+            return Err(format!("day of the week range '{}' runs backwards", base));
+        }
+        let step = match step {
+            None => 1,
+            Some(step) => match step.parse::<usize>() {
+                Ok(n) if (1..=7).contains(&n) => n,
+                _ => {
+                    return Err(format!(
+                        "day of the week step '{}' must be a number from 1 to 7",
+                        step
+                    ));
+                }
+            },
+        };
+        items.extend(
+            (first..=last)
+                .step_by(step)
+                .map(|n| CRONTAB_DAYS[n % 7].to_string()),
+        );
     }
+    Ok(items.join(","))
 }
 
 /// Validate a cadence: exactly one of cron/interval, parseable cron,
@@ -160,9 +263,7 @@ fn validate_cadence(
             "Provide exactly one of cron or interval_seconds".to_string(),
         )),
         (Some(expr), None) => {
-            cron::Schedule::from_str(&normalize_cron(expr)).map_err(|e| {
-                ScheduleError::Invalid(format!("Invalid cron expression '{}': {}", expr, e))
-            })?;
+            parse_cron(expr)?;
             if let Some(tz) = timezone {
                 tz.parse::<chrono_tz::Tz>()
                     .map_err(|_| ScheduleError::Invalid(format!("Unknown timezone '{}'", tz)))?;
@@ -198,9 +299,7 @@ fn next_occurrence(
     after: DateTime<Utc>,
 ) -> Result<DateTime<Utc>> {
     if let Some(expr) = cron_expr {
-        let schedule = cron::Schedule::from_str(&normalize_cron(expr)).map_err(|e| {
-            ScheduleError::Invalid(format!("Invalid cron expression '{}': {}", expr, e))
-        })?;
+        let schedule = parse_cron(expr)?;
         let tz: chrono_tz::Tz = timezone
             .unwrap_or("UTC")
             .parse()
@@ -563,6 +662,10 @@ pub async fn run_scheduler(
         return;
     }
 
+    if let Err(e) = realign_cron_schedules(&pool).await {
+        tracing::error!(error = %e, "Could not realign cron schedules");
+    }
+
     let workflow_service = WorkflowService::new(pool.clone()).with_announcer(announcer);
     let mut interval = tokio::time::interval(config.tick_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -596,6 +699,72 @@ pub async fn run_scheduler(
             }
         }
     }
+}
+
+/// Work out again when each enabled cron schedule next runs, and store the
+/// time where it differs. Returns the number of schedules moved.
+///
+/// A stored `next_run_at` was worked out by the version that stored it. When
+/// a version reads an expression differently (#86: `1-5` was Sunday to
+/// Thursday), a schedule would otherwise run once more at the old time, or
+/// skip a run the new reading has before it. The scheduler calls this when it
+/// starts. A schedule that is already due is left to the tick, which runs it
+/// once as it does any overdue schedule. Safe to run in several processes at
+/// once: the result is the same whoever stores it.
+pub async fn realign_cron_schedules(pool: &PgPool) -> Result<u32> {
+    let mut tx = pool.begin().await?;
+
+    let rows = sqlx::query!(
+        r#"
+        SELECT id, name, cron, timezone, next_run_at
+        FROM workflow_schedules
+        WHERE enabled AND cron IS NOT NULL AND next_run_at > NOW()
+        ORDER BY next_run_at
+        FOR UPDATE SKIP LOCKED
+        "#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let now = Utc::now();
+    let mut moved: u32 = 0;
+
+    for row in rows {
+        let next_run_at =
+            match next_occurrence(row.cron.as_deref(), row.timezone.as_deref(), None, now, now) {
+                Ok(next) => next,
+                Err(e) => {
+                    // The tick disables it when it comes due
+                    tracing::warn!(
+                        schedule = %row.name,
+                        error = %e,
+                        "Schedule cadence not computable; next run left as stored"
+                    );
+                    continue;
+                }
+            };
+        if next_run_at == row.next_run_at {
+            continue;
+        }
+
+        tracing::info!(
+            schedule = %row.name,
+            was = %row.next_run_at,
+            now = %next_run_at,
+            "Schedule's next run realigned with its cron expression"
+        );
+        sqlx::query!(
+            "UPDATE workflow_schedules SET next_run_at = $2 WHERE id = $1",
+            row.id,
+            next_run_at
+        )
+        .execute(&mut *tx)
+        .await?;
+        moved += 1;
+    }
+
+    tx.commit().await?;
+    Ok(moved)
 }
 
 /// Process one batch of due schedules. Returns the number of workflows
@@ -757,4 +926,126 @@ pub async fn process_due_schedules(
 
     tx.commit().await?;
     Ok(fired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Weekday::{self, Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+    use chrono::{Datelike, TimeZone};
+
+    /// The days a cron expression runs on in the week of Monday 2026-12-21,
+    /// in the order they come
+    fn days(expression: &str) -> Vec<Weekday> {
+        let start = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
+        let end = start + ChronoDuration::days(7);
+        let mut days = Vec::new();
+        let mut after = start - ChronoDuration::seconds(1);
+        loop {
+            after = next_occurrence(Some(expression), None, None, after, after).unwrap();
+            if after >= end {
+                return days;
+            }
+            if days.last() != Some(&after.weekday()) {
+                days.push(after.weekday());
+            }
+        }
+    }
+
+    fn refused(expression: &str) -> String {
+        match validate_cadence(Some(expression), None, None) {
+            Err(ScheduleError::Invalid(message)) => message,
+            other => panic!("'{}' should be refused, got {:?}", expression, other),
+        }
+    }
+
+    // #86: the day of the week of a five-field expression is crontab's
+    #[test]
+    fn five_field_day_of_week_is_read_as_crontab_reads_it() {
+        assert_eq!(days("* * * * 1"), [Mon]);
+        assert_eq!(days("15 3 * * 1"), [Mon]);
+        assert_eq!(days("15 3 * * 6"), [Sat]);
+        assert_eq!(days("15 3 * * 1-5"), [Mon, Tue, Wed, Thu, Fri]);
+        assert_eq!(days("15 3 * * 1,3,5"), [Mon, Wed, Fri]);
+        assert_eq!(days("15 3 * * 2,4-5"), [Tue, Thu, Fri]);
+    }
+
+    #[test]
+    fn five_field_sunday_is_0_or_7() {
+        assert_eq!(days("15 3 * * 0"), [Sun]);
+        assert_eq!(days("15 3 * * 7"), [Sun]);
+        assert_eq!(days("15 3 * * 0,6"), [Sat, Sun]);
+        assert_eq!(days("15 3 * * 5-7"), [Fri, Sat, Sun]);
+        assert_eq!(days("15 3 * * 0-7"), [Mon, Tue, Wed, Thu, Fri, Sat, Sun]);
+    }
+
+    #[test]
+    fn five_field_day_of_week_steps() {
+        assert_eq!(days("15 3 * * 1-5/2"), [Mon, Wed, Fri]);
+        assert_eq!(days("15 3 * * 0-6/3"), [Wed, Sat, Sun]);
+        assert_eq!(days("15 3 * * 3/2"), [Wed, Fri]);
+        // Sunday, Tuesday, Thursday, Saturday: crontab's 0-6 by twos
+        assert_eq!(days("15 3 * * */2"), [Tue, Thu, Sat, Sun]);
+    }
+
+    #[test]
+    fn day_of_week_names_and_wildcards_are_left_alone() {
+        assert_eq!(days("15 3 * * MON"), [Mon]);
+        assert_eq!(days("15 3 * * mon-fri"), [Mon, Tue, Wed, Thu, Fri]);
+        assert_eq!(days("15 3 * * sat,sun"), [Sat, Sun]);
+        assert_eq!(days("15 3 * * 1,WED"), [Mon, Wed]);
+        assert_eq!(days("15 3 * * *").len(), 7);
+        assert_eq!(days("15 3 * * ?").len(), 7);
+    }
+
+    #[test]
+    fn a_five_field_day_of_week_that_crontab_does_not_have_is_refused() {
+        assert!(refused("15 3 * * 8").contains("must be 0 to 7"));
+        assert!(refused("15 3 * * 1-9").contains("must be 0 to 7"));
+        assert!(refused("15 3 * * 5-1").contains("runs backwards"));
+        assert!(refused("15 3 * * 1-5/0").contains("step"));
+        assert!(refused("15 3 * * 1-5/x").contains("step"));
+        refused("15 3 * * 1-FRI");
+        refused("15 3 * * FUNDAY");
+        refused("15 3 * * 1,");
+    }
+
+    // Only the day of the week is rewritten
+    #[test]
+    fn the_other_fields_of_a_five_field_expression_are_as_written() {
+        let after = Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap();
+        let next = |expression| next_occurrence(Some(expression), None, None, after, after);
+        assert_eq!(
+            next("15 3 1 * *").unwrap(),
+            Utc.with_ymd_and_hms(2027, 1, 1, 3, 15, 0).unwrap()
+        );
+        assert_eq!(
+            next("*/20 1-5 * * *").unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 21, 1, 0, 0).unwrap()
+        );
+        // The day of the week in the schedule's timezone: Monday 03:15 in
+        // Auckland is Sunday 14:15 UTC
+        assert_eq!(
+            next_occurrence(
+                Some("15 3 * * 1"),
+                Some("Pacific/Auckland"),
+                None,
+                after,
+                after
+            )
+            .unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 27, 14, 15, 0).unwrap()
+        );
+    }
+
+    // With seconds (and a year) the expression is the `cron` crate's own, and
+    // so is its day of the week: 1 is Sunday, 7 is Saturday
+    #[test]
+    fn six_and_seven_field_day_of_week_is_read_as_the_cron_crate_reads_it() {
+        assert_eq!(days("0 15 3 * * 1"), [Sun]);
+        assert_eq!(days("0 15 3 * * 2-6"), [Mon, Tue, Wed, Thu, Fri]);
+        assert_eq!(days("0 15 3 * * 7"), [Sat]);
+        assert_eq!(days("0 15 3 * * MON 2026"), [Mon]);
+        assert!(refused("0 15 3 * * 0").contains("Days of Week"));
+    }
 }

@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A schedule's day of the week is read as crontab reads it**
+  ([#86](https://github.com/kruxia/kruxiaflow/issues/86)). The documentation
+  says a schedule's `cron` is standard 5-field crontab, but the last field
+  was read with the days numbered from 1 for Sunday: `15 3 * * 1` ran on
+  Sunday, `1-5` from Sunday to Thursday, `7` on Saturday, and `0` was
+  refused. In a 5-field expression 0 and 7 are now Sunday and 1 to 6 Monday
+  to Saturday, in single values, lists, ranges (`5-7` is Friday to Sunday)
+  and ranges with a step. A number above 7 is refused, as before.
+  - Names (`MON`, `mon-fri`) were read correctly and are unchanged.
+  - A 6-field expression (leading seconds), or a 7-field one, is unchanged:
+    it is read as the `cron` crate reads it, with 1 for Sunday and 7 for
+    Saturday. `docs/api-reference.md` now has both numberings side by side.
+
+### Upgrading
+
+- **A 5-field schedule with a numbered day of the week moves to the day
+  crontab gives it**, one day later than it has been running: a schedule
+  written as `1-5` ran from Sunday to Thursday and now runs from Monday to
+  Friday. Nothing needs to be done for a schedule that was written for
+  crontab. One that was written to suit the old reading (`2-6` for
+  weekdays) has to be changed: `PATCH /api/v1/schedules/{id}` with the
+  `cron` it should have, best of all with names (`MON-FRI`).
+- **Stored schedules follow at once.** When the scheduler starts, it works
+  out again the next run of every enabled cron schedule that is not yet due,
+  and logs each one it moves. A schedule that is already due at that moment
+  runs once, as an overdue schedule does.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

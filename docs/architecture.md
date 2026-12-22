@@ -2046,7 +2046,11 @@ Activities can be scheduled for future execution using delays or absolute timest
 A **schedule** is a first-class resource (`/api/v1/schedules`, table
 `workflow_schedules`) that submits a workflow definition on a cadence —
 standard 5-field crontab (optional IANA `timezone`, default UTC) or a fixed
-`interval_seconds`. The scheduler loop runs inside `serve` and the
+`interval_seconds`. A 5-field expression's day of the week is crontab's (0
+and 7 are Sunday, 1 is Monday): the scheduler rewrites it to day names before
+the `cron` crate parses it, because the crate numbers the days from 1 for
+Sunday. A 6- or 7-field expression (leading seconds, optional year) is handed
+to the crate as written and keeps the crate's numbering. The scheduler loop runs inside `serve` and the
 distributed `orchestrator` service (env-gated via
 `KRUXIAFLOW_SCHEDULER_ENABLED`, tick `KRUXIAFLOW_SCHEDULER_TICK_INTERVAL_MS`,
 batch `KRUXIAFLOW_SCHEDULER_BATCH_LIMIT`) and submits through
@@ -2066,6 +2070,9 @@ Semantics:
   previous run is non-terminal; `allow` always submits.
 - Re-enabling a disabled schedule recomputes `next_run_at` (a stale past-due
   time does not fire immediately).
+- When the scheduler starts it recomputes `next_run_at` for every enabled
+  cron schedule that is not yet due, so a time stored by a version that read
+  the expression differently is not kept.
 
 ### Activity Retry (Single Authority)
 

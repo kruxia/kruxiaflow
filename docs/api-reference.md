@@ -515,7 +515,8 @@ Content-Type: application/json
   version, default: latest at fire time)
 - Exactly one of `cron` / `interval_seconds` - Required. `cron` is standard
   5-field crontab (minute granularity) or 6-field with leading seconds;
-  `timezone` (IANA name, default UTC) applies to cron only
+  `timezone` (IANA name, default UTC) applies to cron only. See
+  [Day of the week](#day-of-the-week) for how the last field is numbered
 - `overlap_policy` - `skip` (default: don't submit while the previous run is
   still active) or `allow`
 - `enabled` - Default true
@@ -543,6 +544,28 @@ Content-Type: application/json
 ```
 
 **Errors**: 400 (invalid cadence, unknown definition), 409 (name exists)
+
+#### Day of the week
+
+A 5-field `cron` is read as crontab reads it. A 6-field one (leading
+seconds), or 7-field (a year at the end), is read as the
+[`cron` crate](https://docs.rs/cron) reads it, which numbers the days of the
+week differently. Names (`MON`, `mon-fri`) mean the same in both, so prefer
+them where an expression may be read by either rule.
+
+| Day of the week | 5-field (crontab)       | 6- or 7-field      |
+|-----------------|-------------------------|--------------------|
+| Numbers         | 0-7: 0 and 7 are Sunday | 1-7: 1 is Sunday   |
+| `1`             | Monday                  | Sunday             |
+| `1-5`           | Monday to Friday        | Sunday to Thursday |
+| `0`             | Sunday                  | refused            |
+| `7`             | Sunday                  | Saturday           |
+| `MON-FRI`       | Monday to Friday        | Monday to Friday   |
+
+In a 5-field expression the day may be a single value, a list (`1,3,5`), a
+range (`1-5`; `5-7` is Friday to Sunday) or a range with a step (`1-5/2`).
+A number above 7 is refused. The day of the week is the day in the schedule's
+`timezone`.
 
 ### List Schedules
 
