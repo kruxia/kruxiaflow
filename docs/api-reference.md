@@ -1006,8 +1006,15 @@ Content-Type: application/json
         "amount": 100.00
       },
       "settings": {
-        "timeout": 300,
-        "max_retries": 3
+        "timeout_seconds": 300,
+        "retry": {
+          "max_attempts": 4,
+          "strategy": "exponential",
+          "base_seconds": 2,
+          "factor": 2.0,
+          "max_seconds": 300
+        },
+        "cache": false
       },
       "timeout_seconds": 300,
       "output_definitions": [

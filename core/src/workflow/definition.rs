@@ -2,7 +2,7 @@ use super::outputs::ActivityOutputDefinition;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Workflow definition (user-provided, without version)
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,23 +20,59 @@ pub struct WorkflowDefinition {
 
 impl WorkflowDefinition {
     /// Parse workflow definition from YAML string
+    ///
+    /// A key under `settings` that is not a setting is refused (see
+    /// `WrittenSettings`).
     pub fn from_yaml(yaml: &str) -> Result<Self, ValidationError> {
-        let mut definition: WorkflowDefinition = serde_yaml::from_str(yaml)
-            .map_err(|e| ValidationError::SingleError(format!("Failed to parse YAML: {}", e)))?;
+        let parse_error = |e| ValidationError::SingleError(format!("Failed to parse YAML: {}", e));
+        let definition: WorkflowDefinition = serde_yaml::from_str(yaml).map_err(parse_error)?;
+        let written: WrittenSettings = serde_yaml::from_str(yaml).map_err(parse_error)?;
 
-        definition.validate()?;
-        definition.normalize();
-        Ok(definition)
+        definition.checked(written.unknown_keys())
     }
 
     /// Parse workflow definition from JSON string
+    ///
+    /// A key under `settings` that is not a setting is refused (see
+    /// `WrittenSettings`).
     pub fn from_json(json: &str) -> Result<Self, ValidationError> {
-        let mut definition: WorkflowDefinition = serde_json::from_str(json)
-            .map_err(|e| ValidationError::SingleError(format!("Failed to parse JSON: {}", e)))?;
+        let parse_error = |e| ValidationError::SingleError(format!("Failed to parse JSON: {}", e));
+        let definition: WorkflowDefinition = serde_json::from_str(json).map_err(parse_error)?;
+        let written: WrittenSettings = serde_json::from_str(json).map_err(parse_error)?;
 
-        definition.validate()?;
-        definition.normalize();
-        Ok(definition)
+        definition.checked(written.unknown_keys())
+    }
+
+    /// Validate and normalize a definition just parsed. `errors` are those
+    /// already found in its source; they are reported with validation's own.
+    fn checked(mut self, mut errors: ValidationErrors) -> Result<Self, ValidationError> {
+        match self.validate() {
+            Ok(()) => {}
+            Err(ValidationError::MultipleErrors(found)) => errors.merge(found),
+            Err(single) => return Err(single),
+        }
+        if !errors.is_empty() {
+            return Err(ValidationError::MultipleErrors(errors));
+        }
+        self.normalize();
+        Ok(self)
+    }
+
+    /// The retry policy an activity is queued with: its own `settings.retry`
+    /// or, when it has none, the workflow's `settings.max_retries` with the
+    /// default backoff. `None` when the definition gives neither: the queue's
+    /// default applies (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`).
+    pub fn retry_policy_for(&self, activity: &ActivityDefinition) -> Option<RetryPolicy> {
+        let own = activity.settings.as_ref().and_then(|s| s.retry.clone());
+        own.or_else(|| {
+            let max_retries = self.settings.as_ref()?.max_retries?;
+            Some(RetryPolicy {
+                // `max_retries` counts the tries after the first,
+                // `max_attempts` all of them
+                max_attempts: max_retries.saturating_add(1),
+                ..RetryPolicy::default()
+            })
+        })
     }
 
     /// Serialize workflow definition to YAML string
@@ -794,13 +830,175 @@ pub struct WorkflowSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 
-    /// Maximum retry attempts for transient failures
+    /// How many times an activity that has no `retry` of its own is tried
+    /// again after it fails retryably: 0 is one try and no more. The delay
+    /// between tries is the default one (exponential, 2 s doubling, at most
+    /// 300 s). Without it the queue's default applies
+    /// (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3). See
+    /// [`WorkflowDefinition::retry_policy_for`]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 
     /// Workflow-level budget limit
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSettings>,
+}
+
+/// The `settings` of a definition as its source writes them, key by key.
+///
+/// Reading a definition into [`WorkflowSettings`] and [`ActivitySettings`]
+/// drops every key they don't have, so a definition that asks for something
+/// Kruxia Flow will not do (`max_retries` on an activity, `timeout` for
+/// `timeout_seconds`) would be accepted in silence (#87). The source is read
+/// a second time into this, only to find those keys, and
+/// [`WorkflowDefinition::from_yaml`] and [`WorkflowDefinition::from_json`]
+/// refuse a definition that has any.
+///
+/// This is done when a definition is parsed from its source and not with
+/// `deny_unknown_fields`, which would also apply to stored definitions and
+/// queued activities: those must stay readable by a version that has a
+/// setting fewer.
+#[derive(Deserialize)]
+struct WrittenSettings {
+    #[serde(default)]
+    settings: Option<BTreeMap<String, serde_json::Value>>,
+
+    #[serde(default)]
+    activities: Vec<WrittenActivitySettings>,
+}
+
+#[derive(Deserialize)]
+struct WrittenActivitySettings {
+    key: String,
+
+    #[serde(default)]
+    settings: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl WrittenSettings {
+    /// An error for every key under `settings` that is not a setting, in the
+    /// workflow's settings, each activity's, and the maps inside them
+    fn unknown_keys(&self) -> ValidationErrors {
+        let mut errors = ValidationErrors::new();
+
+        if let Some(settings) = &self.settings {
+            refuse_unknown_keys(
+                &mut errors,
+                "settings",
+                "a workflow's settings",
+                settings,
+                field_names::<WorkflowSettings>(),
+                &[("budget", field_names::<BudgetSettings>())],
+            );
+        }
+
+        for activity in &self.activities {
+            if let Some(settings) = &activity.settings {
+                refuse_unknown_keys(
+                    &mut errors,
+                    &format!("activity.{}.settings", activity.key),
+                    "an activity's settings",
+                    settings,
+                    field_names::<ActivitySettings>(),
+                    &[
+                        ("retry", field_names::<RetryPolicy>()),
+                        ("budget", field_names::<BudgetSettings>()),
+                        ("wait_for_signal", field_names::<WaitForSignalSettings>()),
+                        ("streaming", field_names::<StreamingOptions>()),
+                    ],
+                );
+            }
+        }
+
+        errors
+    }
+}
+
+/// Add an error to `errors`, under `field`, for each key of `written` that is
+/// not one of `known`, and for each unknown key of the maps in `written`
+/// that `nested` gives the keys of.
+fn refuse_unknown_keys(
+    errors: &mut ValidationErrors,
+    field: &str,
+    what: &str,
+    written: &BTreeMap<String, serde_json::Value>,
+    known: &[&str],
+    nested: &[(&str, &[&str])],
+) {
+    let mut refuse = |field: &str, what: &str, key: &str, known: &[&str]| {
+        let mut message = format!(
+            "Unknown key '{}' in {}. The keys it can have are: {}",
+            key,
+            what,
+            known.join(", ")
+        );
+        if key == "max_retries" {
+            message.push_str(
+                ". An activity's tries are set with `retry: {max_attempts: N}`, \
+                 and `max_retries` in the workflow's settings is the default \
+                 for activities without `retry`",
+            );
+        }
+        errors.add(field, &message);
+    };
+
+    for (key, value) in written {
+        if !known.contains(&key.as_str()) {
+            refuse(field, what, key, known);
+            continue;
+        }
+        let keys_inside = nested.iter().find(|(name, _)| name == key);
+        if let (Some((_, known)), Some(inside)) = (keys_inside, value.as_object()) {
+            for key_inside in inside.keys().filter(|k| !known.contains(&k.as_str())) {
+                refuse(
+                    &format!("{}.{}", field, key),
+                    &format!("`{}`", key),
+                    key_inside,
+                    known,
+                );
+            }
+        }
+    }
+}
+
+/// The keys serde reads into the struct `T`: its fields as a definition
+/// writes them, taken from the `Deserialize` implementation itself so that a
+/// list of them cannot fall behind the struct. Empty if `T` is not read as a
+/// struct.
+fn field_names<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    use serde::de::{Error as _, Visitor, value::Error};
+
+    /// A deserializer with nothing in it, which notes the fields a struct
+    /// asks for
+    struct Fields<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for Fields<'_> {
+        type Error = Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+            Err(Error::custom("not a struct"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Error> {
+            *self.0 = fields;
+            Err(Error::custom("fields noted"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+            string bytes byte_buf option unit unit_struct newtype_struct seq
+            tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut fields: &'static [&'static str] = &[];
+    let _ = T::deserialize(Fields(&mut fields));
+    fields
 }
 
 /// Activity-level settings

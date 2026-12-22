@@ -191,7 +191,7 @@ reported as `"outcome": "already_cancelled"`.
 
 `list_activities` and `get_workflow_authoring_guide` are maintained by hand in `kruxiaflow/src/mcp/tools/discovery.rs`. Tests guard them:
 
-- every example in the guide must parse as a workflow, without dropping any settings key, and with `{{ }}` conditions;
+- every example in the guide must parse as a workflow (an unknown settings key is refused when a definition is parsed), and with `{{ }}` conditions;
 - examples may use only real activity fields (not `output_definitions`, not `streaming` under settings) and each activity's real parameters;
 - `WORKFLOW` references must exist;
 - the catalog's parameter and output names must match the activities', in both directions, and every catalog entry must be in the test's table;

@@ -2094,6 +2094,14 @@ would exceed one on its estimate, is withdrawn via
 `ActivityQueue::cancel_pending` and fails permanently, preserving budget
 enforcement on the retry path.
 
+The number of retries comes from the first of these that is given: the
+activity's `settings.retry.max_attempts` (total tries, so one less in the
+`max_retries` column), the workflow's `settings.max_retries`, the server's
+`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES` (3). The orchestrator resolves the
+first two when it schedules an activity
+(`WorkflowDefinition::retry_policy_for`) and queues it with the resulting
+`settings.retry`, so the queue reads one place.
+
 Event dedup is **attempt-aware**: the `workflow_events` unique index includes
 the payload's `attempt`, so each attempt's `ActivityFailed` (and retry
 `ActivityScheduled`) is a distinct event while replays of the same attempt
@@ -3887,8 +3895,8 @@ activities:
 - `llm_prompt`: LLM completions with multi-model fallback, budget awareness, and streaming
 - `email_send`: HTML/text email via SMTP with attachments support
 
-**Activity Settings**:
-- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`)
+**Activity Settings** (`settings:` on an activity):
+- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`). `max_attempts` counts every try, the first included
 - `timeout_seconds`: Activity execution timeout
 - `budget`: A limit of the activity's own (`limit`, `action`); without a limit, makes a `std` activity budgeted (`{}`) or exempts another worker's (`action: continue`)
 - `delay`: Delayed execution for rate limiting (e.g., `"5s"`)
@@ -3906,7 +3914,22 @@ activities:
   checker. Activity timeouts (`timeout_seconds`) and signal waits with a
   timeout still bound their own steps; a signal wait with no timeout lasts
   until its signal arrives or the workflow ends.
+- `max_retries`: How many times an activity that has no `retry` of its own
+  is tried again after it fails retryably; `0` is one try and no more. The
+  delay between tries is the default one (exponential, 2 s doubling, at most
+  300 s). Without it the server's default applies
+  (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
 - `budget`: Workflow-level cost limit (`limit`, `action`)
+
+**Unknown settings are refused.** A key under `settings` that is not one of
+those above (for an activity also `cache`, `cache_ttl`, `iteration_limit`,
+`wait_for_signal` and `streaming`), or a key inside `retry`, `budget`,
+`wait_for_signal` or `streaming` that they don't have, fails the deployment
+with a 422 that names the key and the keys that exist: `timeout` written for
+`timeout_seconds`, or `max_retries` on an activity, would otherwise be
+dropped and the definition accepted. The check is made on the source of a
+definition as it is deployed (`WorkflowDefinition::from_yaml` /
+`from_json`), not when a stored definition is read.
 
 **Iterative Workflows (Loops)**:
 - Loop detection via back-edges in dependency graph

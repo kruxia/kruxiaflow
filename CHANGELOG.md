@@ -7,8 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A definition with a setting that does not exist is refused**
+  ([#87](https://github.com/kruxia/kruxiaflow/issues/87)). A key under
+  `settings` that Kruxia Flow does not have was dropped when the definition
+  was read, and the definition accepted: `max_retries: 0` on an activity
+  that must not be repeated was tried four times, and `timeout` written for
+  `timeout_seconds` set no timeout. Deploying such a definition now answers
+  `422` with a sentence that names the key and the keys that exist, under
+  the field it was found in (`activity.<key>.settings`):
+  `Unknown key 'timeout' in an activity's settings. The keys it can have
+  are: timeout_seconds, retry, budget, ...`.
+  - It applies to the workflow's `settings`, each activity's `settings`, and
+    the maps inside them: `retry`, `budget`, `wait_for_signal` and
+    `streaming`. Keys elsewhere in a definition are read as before.
+  - It is checked where a definition is deployed (the REST API and the MCP
+    server's `deploy_workflow` and `validate_workflow`). Definitions already
+    stored are not read again and keep working.
+  - **API:** `WorkflowDefinition::from_yaml` and `from_json` return these
+    errors with validation's own, in `ValidationError::MultipleErrors`.
+
 ### Fixed
 
+- **`max_retries` in a workflow's settings does what it says**
+  ([#87](https://github.com/kruxia/kruxiaflow/issues/87)). It was accepted,
+  stored and never read. It is now the number of times an activity that has
+  no `retry` of its own is tried again after it fails retryably: `0` is one
+  try and no more. The delay between tries is the default one (2 s doubling,
+  at most 300 s). An activity's own `settings.retry` still decides for that
+  activity, and a workflow without `max_retries` keeps the server's default
+  (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
+  - An activity cannot have `max_retries`: write
+    `retry: {max_attempts: N}`, which counts every try, the first included.
+  - **API:** `WorkflowDefinition::retry_policy_for`. An activity that takes
+    the workflow's `max_retries` is queued with the `settings.retry` that
+    results, so a worker sees it in the activity's `settings`.
+- **The poll response in `docs/api-reference.md` shows settings that
+  exist.** Its example had `"timeout"` and `"max_retries"`, which no
+  activity has. The README's caching example is corrected the same way:
+  `cache` is `true` with the lifetime in `cache_ttl`, not a map.
 - **A schedule's day of the week is read as crontab reads it**
   ([#86](https://github.com/kruxia/kruxiaflow/issues/86)). The documentation
   says a schedule's `cron` is standard 5-field crontab, but the last field
@@ -24,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
+- **Definitions that were accepted can now be refused.** Before deploying a
+  definition again, remove or correct any key under `settings` that the
+  `422` names. Usual cases: `timeout` for `timeout_seconds` on an activity,
+  `max_retries` on an activity (use `retry: {max_attempts: N}`), and
+  `iteration_scoped` under `settings` (it belongs on the activity). None of
+  them had any effect before.
+- **A workflow whose settings have `max_retries` starts to follow it** for
+  activities scheduled after the upgrade: with `max_retries: 0` an activity
+  without `retry` is tried once where it was tried four times, and with a
+  number above 3 it is tried more often than before.
 - **A 5-field schedule with a numbered day of the week moves to the day
   crontab gives it**, one day later than it has been running: a schedule
   written as `1-5` ran from Sunday to Thursday and now runs from Monday to
