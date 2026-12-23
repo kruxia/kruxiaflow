@@ -441,11 +441,51 @@ activities:
     assert_eq!(state.status, WorkflowStatus::Failed);
 }
 
+/// A condition on a skipped step that doesn't read its status is not
+/// evaluated (#78): `classify` is skipped (its own condition is false), and
+/// `act`'s condition reads `classify.result`, which a skipped step does not
+/// have. `act` requires `classify` to have completed, so it is skipped, with
+/// no template error, and the workflow completes.
+#[sqlx::test(migrations = "../migrations")]
+async fn test_condition_on_a_skipped_step_result_skips_its_activity(pool: PgPool) {
+    let pool = common::unshared_pool(&pool).await;
+    let state = run_workflow(
+        &pool,
+        r#"
+name: result_after_skip
+activities:
+  - key: first
+    worker: test
+    activity_name: echo
+  - key: classify
+    worker: test
+    activity_name: echo
+    depends_on:
+      - activity_key: first
+        conditions: ["{{ first.result.value == 2 }}"]
+  - key: act
+    worker: test
+    activity_name: echo
+    depends_on:
+      - activity_key: classify
+        conditions: ["{{ classify.result.value == 1 }}"]
+"#,
+    )
+    .await;
+
+    assert_eq!(status(&state, "first"), WorkflowActivityStatus::Completed);
+    assert_eq!(status(&state, "classify"), WorkflowActivityStatus::Skipped);
+    assert_eq!(status(&state, "act"), WorkflowActivityStatus::Skipped);
+    assert_eq!(state.activities["act"].error, None);
+    assert_eq!(state.status, WorkflowStatus::Completed);
+}
+
 /// A condition that can only be evaluated after an earlier skip in the same
 /// pass: `classify` is skipped (its own condition is false), which makes it
-/// terminal, and `act`'s condition on it refers to its result, which a
-/// skipped step does not have. The skip pass must fail `act` rather than
-/// leave it NotScheduled with nothing left to wake it.
+/// terminal. `act`'s condition reads `classify.status`, so it is evaluated
+/// (#78), and then refers to its result, which a skipped step does not have.
+/// The skip pass must fail `act` rather than leave it NotScheduled with
+/// nothing left to wake it.
 #[sqlx::test(migrations = "../migrations")]
 async fn test_condition_unresolvable_after_a_skip_fails_its_activity(pool: PgPool) {
     let pool = common::unshared_pool(&pool).await;
@@ -468,7 +508,7 @@ activities:
     activity_name: echo
     depends_on:
       - activity_key: classify
-        conditions: ["{{ classify.result.value == 1 }}"]
+        conditions: ["{{ classify.status == 'skipped' and classify.result.value == 1 }}"]
 "#,
     )
     .await;

@@ -1,5 +1,5 @@
 use super::{OrchestratorError, Result, WorkflowActivityStatus, WorkflowState};
-use crate::workflow::template::{TemplateContext, resolve_template_value};
+use crate::workflow::template::{TemplateContext, resolve_template_value, template_reads};
 use crate::workflow::{ActivityDefinition, ActivityRelationship, WorkflowDefinition};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -377,6 +377,11 @@ fn is_upstream_of_round_unsettled(
 ///
 /// #### Forward Dependencies (`is_back_edge = false`):
 /// Standard sequential dependencies (all terminal, see 4b):
+/// - **Implicit `completed`** (if conditions specified, #78): a dependency
+///   whose prerequisite failed or was skipped is not applicable, and its
+///   conditions are not evaluated, unless one of them reads the
+///   prerequisite's status (`{{ prereq.status == 'failed' }}`, see
+///   [`conditions_read_status`])
 /// - **Condition Evaluation** (if conditions specified):
 ///   - Build template context with all activity outputs
 ///   - Evaluate each condition expression via MiniJinja
@@ -420,6 +425,8 @@ fn is_upstream_of_round_unsettled(
 /// - Empty condition list → Dependency always applicable
 /// - Non-empty conditions → **ALL** must evaluate to `true` (AND)
 /// - Failed conditions → Dependency not applicable (doesn't block activity)
+/// - Prerequisite failed or skipped → Dependency not applicable, unless a
+///   condition reads the prerequisite's status (#78)
 ///
 /// **Example**:
 /// ```yaml
@@ -576,6 +583,21 @@ fn is_activity_ready(
 
             // Check conditions (if any)
             if let Some(condition_list) = &dep_rel.conditions {
+                // A conditional dependency also requires its prerequisite to
+                // have completed, unless a condition reads the prerequisite's
+                // status: that one routes on the outcome itself (#78)
+                if dependency_state.status != WorkflowActivityStatus::Completed
+                    && !conditions_read_status(condition_list, &dep_rel.activity_key)
+                {
+                    tracing::trace!(
+                        "Activity {} dependency {} not applicable: it is {:?} and no condition reads its status",
+                        activity.key,
+                        dep_rel.activity_key,
+                        dependency_state.status
+                    );
+                    continue;
+                }
+
                 // Build template context for condition evaluation;
                 // {{ACTIVITY.*}} is the activity these conditions gate
                 let mut context = build_condition_context(state);
@@ -755,6 +777,23 @@ fn evaluate_loop_condition(
 
     // All conditions met: loop back only if the dependency has completed
     Ok(dep_state.status == WorkflowActivityStatus::Completed)
+}
+
+/// Whether a conditional dependency routes on its prerequisite's outcome: one
+/// of its conditions reads `<prerequisite>.status` (#78). Only the
+/// prerequisite's own status counts; a condition that reads another step's
+/// status does not.
+///
+/// Decided from the condition text alone, so it is fixed with the definition.
+/// A status the template reaches another way (by subscript, or through a
+/// variable it sets) counts as not read, the safe side: the prerequisite must
+/// then have completed. Only called for a prerequisite that failed or was
+/// skipped.
+fn conditions_read_status(conditions: &[String], prerequisite: &str) -> bool {
+    let path = format!("{prerequisite}.status");
+    conditions
+        .iter()
+        .any(|condition| template_reads(condition, &path))
 }
 
 /// Get list of dependencies (activities this activity depends on)
@@ -2532,6 +2571,173 @@ mod tests {
             find_skipped_activities(&definition, &state)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    // ============================================================================
+    // A conditional dependency requires its prerequisite to have completed,
+    // unless a condition reads the prerequisite's status (#78)
+    // ============================================================================
+
+    fn conditional(key: &str, condition: &str) -> ActivityRelationship {
+        ActivityRelationship {
+            activity_key: key.to_string(),
+            conditions: Some(vec![condition.to_string()]),
+            is_back_edge: false,
+        }
+    }
+
+    /// `render`, then `publish` on `render` with the given conditional
+    /// dependencies; `render` in `render_status`
+    fn publish_after_render(
+        depends_on: Vec<ActivityRelationship>,
+        render_status: WorkflowActivityStatus,
+    ) -> (WorkflowDefinition, WorkflowState) {
+        let definition = WorkflowDefinition {
+            name: "test".to_string(),
+            settings: None,
+            activities: vec![
+                make_activity_def("render", None),
+                make_activity_def("other", None),
+                make_activity_def("publish", Some(depends_on)),
+            ],
+        };
+        let mut state = make_workflow_state(vec![
+            make_activity_state("render", render_status),
+            make_activity_state("other", WorkflowActivityStatus::Failed),
+            make_activity_state("publish", WorkflowActivityStatus::NotScheduled),
+        ]);
+        state.input = serde_json::json!({"publish": true});
+        (definition, state)
+    }
+
+    fn keys(activities: &[&ActivityDefinition]) -> Vec<String> {
+        activities.iter().map(|a| a.key.clone()).collect()
+    }
+
+    #[test]
+    fn test_condition_without_status_requires_completed_prerequisite() {
+        for render in [
+            WorkflowActivityStatus::Failed,
+            WorkflowActivityStatus::Skipped,
+        ] {
+            let (definition, state) =
+                publish_after_render(vec![conditional("render", "{{ INPUT.publish }}")], render);
+            assert!(
+                find_ready_activities(&definition, &state)
+                    .unwrap()
+                    .is_empty(),
+                "publish ran after render was {render:?}"
+            );
+            assert_eq!(
+                keys(&find_skipped_activities(&definition, &state).unwrap()),
+                ["publish"]
+            );
+        }
+    }
+
+    #[test]
+    fn test_condition_without_status_runs_after_completed_prerequisite() {
+        let (definition, state) = publish_after_render(
+            vec![conditional("render", "{{ INPUT.publish }}")],
+            WorkflowActivityStatus::Completed,
+        );
+        assert_eq!(
+            keys(&find_ready_activities(&definition, &state).unwrap()),
+            ["publish"]
+        );
+    }
+
+    #[test]
+    fn test_condition_reading_prerequisite_status_runs_after_failure_or_skip() {
+        for (render, condition) in [
+            (
+                WorkflowActivityStatus::Failed,
+                "{{ render.status == 'failed' }}",
+            ),
+            (
+                WorkflowActivityStatus::Skipped,
+                "{{ render.status == 'skipped' }}",
+            ),
+            (
+                WorkflowActivityStatus::Failed,
+                "{{ render.status | upper == 'FAILED' }}",
+            ),
+            (
+                WorkflowActivityStatus::Failed,
+                "{% if render.status != 'completed' %}true{% endif %}",
+            ),
+        ] {
+            let (definition, state) =
+                publish_after_render(vec![conditional("render", condition)], render);
+            assert_eq!(
+                keys(&find_ready_activities(&definition, &state).unwrap()),
+                ["publish"],
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_condition_reading_another_steps_status_does_not_opt_out() {
+        let (definition, state) = publish_after_render(
+            vec![conditional("render", "{{ other.status == 'failed' }}")],
+            WorkflowActivityStatus::Failed,
+        );
+        assert!(
+            find_ready_activities(&definition, &state)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            keys(&find_skipped_activities(&definition, &state).unwrap()),
+            ["publish"]
+        );
+    }
+
+    #[test]
+    fn test_condition_on_failed_prerequisite_result_skips_without_template_error() {
+        for render in [
+            WorkflowActivityStatus::Failed,
+            WorkflowActivityStatus::Skipped,
+        ] {
+            let (definition, state) = publish_after_render(
+                vec![conditional("render", "{{ render.result.ok == true }}")],
+                render,
+            );
+            let (skipped, unresolvable) =
+                find_skipped_or_unresolvable_activities(&definition, &state).unwrap();
+            assert_eq!(keys(&skipped), ["publish"]);
+            assert!(unresolvable.is_empty(), "{render:?}");
+        }
+    }
+
+    #[test]
+    fn test_another_applicable_dependency_runs_the_step_after_a_failure() {
+        let definition = WorkflowDefinition {
+            name: "test".to_string(),
+            settings: None,
+            activities: vec![
+                make_activity_def("render", None),
+                make_activity_def("fallback", None),
+                make_activity_def(
+                    "publish",
+                    Some(vec![
+                        conditional("render", "{{ INPUT.publish }}"),
+                        conditional("fallback", "{{ INPUT.publish }}"),
+                    ]),
+                ),
+            ],
+        };
+        let mut state = make_workflow_state(vec![
+            make_activity_state("render", WorkflowActivityStatus::Failed),
+            make_activity_state("fallback", WorkflowActivityStatus::Completed),
+            make_activity_state("publish", WorkflowActivityStatus::NotScheduled),
+        ]);
+        state.input = serde_json::json!({"publish": true});
+        assert_eq!(
+            keys(&find_ready_activities(&definition, &state).unwrap()),
+            ["publish"]
         );
     }
 }
