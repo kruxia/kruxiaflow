@@ -74,6 +74,11 @@ pub struct GetWorkflowDefinitionResponse {
     /// Workflow version
     pub version: String,
 
+    /// The definition's settings, as they were deployed (`timeout`,
+    /// `max_retries`, `budget`, `success`). Left out when it has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<dto::WorkflowSettings>,
+
     /// Activities in this workflow
     pub activities: Vec<dto::ActivityDefinition>,
 
@@ -161,12 +166,37 @@ mod tests {
         let response = GetWorkflowDefinitionResponse {
             name: "test-wf".to_string(),
             version: "v1".to_string(),
+            settings: None,
             activities: vec![],
             created_at: chrono::Utc::now(),
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["name"], "test-wf");
         assert_eq!(json["activities"].as_array().unwrap().len(), 0);
+        // A definition with no settings reads back without the key
+        assert!(json.get("settings").is_none());
+    }
+
+    #[test]
+    fn test_get_definition_response_serializes_settings() {
+        let settings: dto::WorkflowSettings = serde_json::from_value(serde_json::json!({
+            "timeout": 600,
+            "success": {"all_of": ["report"]}
+        }))
+        .unwrap();
+        let response = GetWorkflowDefinitionResponse {
+            name: "test-wf".to_string(),
+            version: "v1".to_string(),
+            settings: Some(settings),
+            activities: vec![],
+            created_at: chrono::Utc::now(),
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        // Only what was set is written
+        assert_eq!(
+            json["settings"],
+            serde_json::json!({"timeout": 600, "success": {"all_of": ["report"]}})
+        );
     }
 
     #[test]
@@ -631,6 +661,7 @@ pub async fn get_workflow_definition(
     Ok(Json(GetWorkflowDefinitionResponse {
         name: stored.name,
         version: stored.version,
+        settings: stored.settings.map(Into::into),
         activities: stored.activities.into_iter().map(Into::into).collect(),
         created_at: stored.created_at,
     }))

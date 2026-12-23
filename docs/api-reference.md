@@ -295,6 +295,12 @@ Authorization: Bearer <token>
 {
   "name": "payment_processing",
   "version": "20251105.143022.123456",
+  "settings": {
+    "timeout": 600,
+    "max_retries": 1,
+    "budget": { "limit": "2.50", "action": "abort" },
+    "success": { "all_of": ["capture_payment"] }
+  },
   "activities": [
     {
       "key": "authorize_payment",
@@ -308,6 +314,11 @@ Authorization: Bearer <token>
   "created_at": "2025-11-05T14:30:22.123456Z"
 }
 ```
+
+`settings` are the definition's own, as they were deployed: only what it
+set is there, and a definition with no settings has no `settings` key.
+Without `version` and `created_at`, which are the server's, the response is
+the definition: deploying it again answers `"unchanged": true`.
 
 ---
 
