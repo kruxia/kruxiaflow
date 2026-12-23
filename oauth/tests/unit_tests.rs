@@ -521,17 +521,110 @@ async fn test_postgres_auth_service_with_invalid_public_key(pool: PgPool) {
     assert!(result.is_err(), "Should fail with invalid public key");
 }
 
+// #63: the public key is the private key's own, whether or not it is given
+
+/// The test private key in its other form, PKCS#1 (`BEGIN RSA PRIVATE KEY`)
+fn test_private_key_pkcs1() -> String {
+    include_str!("private-pkcs1.pem").to_string()
+}
+
+/// The public half of some other key
+fn another_public_key() -> String {
+    include_str!("../../docker-keys/public.pem").to_string()
+}
+
+fn test_claims() -> Claims {
+    let now = Utc::now();
+    Claims {
+        sub: "client-1".to_string(),
+        jti: Uuid::now_v7().to_string(),
+        iss: "test".to_string(),
+        aud: "test".to_string(),
+        exp: (now + Duration::hours(1)).timestamp(),
+        iat: now.timestamp(),
+    }
+}
+
+/// Given only the private key, in either form it is written in, the service
+/// verifies the tokens it signs, and they are the tokens a service given the
+/// public key verifies
 #[sqlx::test(migrations = "../migrations")]
-async fn test_postgres_auth_service_without_public_key(pool: PgPool) {
-    let mut config = test_auth_config();
-    config.rsa_public_key_pem = None;
+async fn test_public_key_is_taken_from_the_private_key(pool: PgPool) {
+    let with_both = PostgresAuthService::new(pool.clone(), test_auth_config()).unwrap();
 
-    // Should try to use private key for decoding
-    let result = PostgresAuthService::new(pool, config);
+    for (form, private_key) in [
+        ("PKCS#8", test_private_key()),
+        ("PKCS#1", test_private_key_pkcs1()),
+    ] {
+        let private_only = PostgresAuthService::new(
+            pool.clone(),
+            AuthConfig {
+                rsa_private_key_pem: private_key,
+                rsa_public_key_pem: None,
+                ..test_auth_config()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{form}: {e}"));
 
-    // This might succeed or fail depending on the key format
-    // The important thing is we're testing the code path
-    let _ = result;
+        // What it signs, it verifies
+        let token = private_only.sign_jwt(test_claims()).unwrap();
+        let claims = private_only
+            .verify_jwt(&token)
+            .unwrap_or_else(|e| panic!("{form}: its own token is refused: {e}"));
+        assert_eq!(claims.sub, "client-1");
+
+        // The key it worked out is the public key: each verifies the other's
+        with_both.verify_jwt(&token).unwrap();
+        let token = with_both.sign_jwt(test_claims()).unwrap();
+        private_only.verify_jwt(&token).unwrap();
+
+        // And it still refuses what another key signed
+        let mut forged = token.clone();
+        forged.truncate(token.len() - 8);
+        forged.push_str("AAAAAAAA");
+        assert!(matches!(
+            private_only.verify_jwt(&forged),
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
+}
+
+/// A public key that is not the private key's would refuse every token the
+/// service issued: the service does not start
+#[sqlx::test(migrations = "../migrations")]
+async fn test_public_key_of_another_private_key_is_refused(pool: PgPool) {
+    let result = PostgresAuthService::new(
+        pool,
+        AuthConfig {
+            rsa_public_key_pem: Some(another_public_key()),
+            ..test_auth_config()
+        },
+    );
+
+    let Err(AuthError::InternalError(message)) = result else {
+        panic!("a service with keys that are not a pair was created");
+    };
+    assert!(message.contains("not a pair"), "{message}");
+    assert!(
+        message.contains("KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM"),
+        "{message}"
+    );
+}
+
+/// What is given as the private key has to be one
+#[sqlx::test(migrations = "../migrations")]
+async fn test_private_key_that_is_not_one_is_refused(pool: PgPool) {
+    for not_a_private_key in [test_public_key(), "not a key".to_string()] {
+        let result = PostgresAuthService::new(
+            pool.clone(),
+            AuthConfig {
+                rsa_private_key_pem: not_a_private_key,
+                rsa_public_key_pem: None,
+                ..test_auth_config()
+            },
+        );
+        assert!(matches!(result, Err(AuthError::InternalError(_))));
+    }
 }
 
 #[sqlx::test(migrations = "../migrations")]
