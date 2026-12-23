@@ -7,6 +7,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A definition with a key that does not exist is refused**
+  ([#87](https://github.com/kruxia/kruxiaflow/issues/87)). A key that
+  Kruxia Flow does not have was dropped when the definition was read, and
+  the definition accepted: `max_retries: 0` on an activity that must not be
+  repeated was tried four times, `timeout` written for `timeout_seconds` set
+  no timeout, and a misspelt `depends_on` left its activity with no
+  dependency. Deploying such a definition now answers `422` with a sentence
+  that names the key and the keys that exist, under the place it was found
+  (`activity.<key>.settings`):
+  `Unknown key 'timeout' in an activity's settings. The keys it can have
+  are: timeout_seconds, retry, budget, ...`.
+  - **Nothing in a definition is ignored any more**, except inside an
+    activity's `parameters`, which are the activity's own. The check covers
+    the definition's top level, each activity, each entry of `depends_on`
+    and `dependency_of`, each output, the workflow's and the activities'
+    `settings`, and the maps inside them (`retry`, `budget`,
+    `wait_for_signal`, `streaming`).
+  - **A definition has no `description`.** One at the top level was never
+    kept or returned, and is refused like any other key: make it a comment.
+    The examples and the documentation had one in most definitions; they are
+    comments now.
+  - **`streaming` under an activity's `settings` is refused.** It is set on
+    the activity (`streaming: true` beside `settings`). Under `settings` it
+    was accepted and overwritten, so it never turned streaming on.
+  - `is_loop_activity` and `is_back_edge`, which a definition taken from
+    the API carries, are still accepted and computed again. Its `version`
+    and `created_at` are refused: the server gives them.
+  - It is checked where a definition is deployed (the REST API and the MCP
+    server's `deploy_workflow` and `validate_workflow`). Definitions already
+    stored are not read again and keep working.
+  - **API:** `WorkflowDefinition::from_yaml` and `from_json` return these
+    errors with validation's own, in `ValidationError::MultipleErrors`.
+
+### Fixed
+
+- **`max_retries` in a workflow's settings does what it says**
+  ([#87](https://github.com/kruxia/kruxiaflow/issues/87)). It was accepted,
+  stored and never read. It is now the number of times an activity that has
+  no `retry` of its own is tried again after it fails retryably: `0` is one
+  try and no more. The delay between tries is the default one (2 s doubling,
+  at most 300 s). An activity's own `settings.retry` still decides for that
+  activity, and a workflow without `max_retries` keeps the server's default
+  (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
+  - An activity cannot have `max_retries`: write
+    `retry: {max_attempts: N}`, which counts every try, the first included.
+  - **API:** `WorkflowDefinition::retry_policy_for`. An activity that takes
+    the workflow's `max_retries` is queued with the `settings.retry` that
+    results, so a worker sees it in the activity's `settings`.
+- **The documentation's definitions use keys that exist.** The poll
+  response in `docs/api-reference.md` had `"timeout"` and `"max_retries"`,
+  which no activity has, and its deploy request had a dependency and an
+  output that did not parse. The README's caching example had `cache` as a
+  map: it is `true`, with the lifetime in `cache_ttl`. Two definitions in
+  `docs/architecture.md` were written in a syntax from before the first
+  release.
+- **A schedule's day of the week is read as crontab reads it**
+  ([#86](https://github.com/kruxia/kruxiaflow/issues/86)). The documentation
+  says a schedule's `cron` is standard 5-field crontab, but the last field
+  was read with the days numbered from 1 for Sunday: `15 3 * * 1` ran on
+  Sunday, `1-5` from Sunday to Thursday, `7` on Saturday, and `0` was
+  refused. In a 5-field expression 0 and 7 are now Sunday and 1 to 6 Monday
+  to Saturday, in single values, lists, ranges (`5-7` is Friday to Sunday)
+  and ranges with a step. A number above 7 is refused, as before.
+  - Names (`MON`, `mon-fri`) were read correctly and are unchanged.
+  - A 6-field expression (leading seconds), or a 7-field one, is unchanged:
+    it is read as the `cron` crate reads it, with 1 for Sunday and 7 for
+    Saturday. `docs/api-reference.md` now has both numberings side by side.
+
+### Upgrading
+
+- **Definitions that were accepted can now be refused.** Before deploying a
+  definition again, remove or correct every key the `422` names. The usual
+  cases, none of which had any effect before:
+  - a top-level `description`: make it a comment. Most definitions copied
+    from the examples have one;
+  - `timeout` for `timeout_seconds` on an activity;
+  - `max_retries` on an activity: use `retry: {max_attempts: N}`;
+  - `streaming` or `iteration_scoped` under `settings`: both belong on the
+    activity. The Python SDK (0.4.1) writes them under `settings`, so a
+    definition built with either set is refused until the SDK is
+    corrected;
+  - `version` and `created_at` in a definition taken from
+    `GET /api/v1/workflow_definitions/{name}`.
+
+  A service that deploys its definitions when it starts will fail there
+  until they are corrected. Definitions already stored are not affected.
+- **A workflow whose settings have `max_retries` starts to follow it** for
+  activities scheduled after the upgrade: with `max_retries: 0` an activity
+  without `retry` is tried once where it was tried four times, and with a
+  number above 3 it is tried more often than before.
+- **A 5-field schedule with a numbered day of the week moves to the day
+  crontab gives it**, one day later than it has been running: a schedule
+  written as `1-5` ran from Sunday to Thursday and now runs from Monday to
+  Friday. Nothing needs to be done for a schedule that was written for
+  crontab. One that was written to suit the old reading (`2-6` for
+  weekdays) has to be changed: `PATCH /api/v1/schedules/{id}` with the
+  `cron` it should have, best of all with names (`MON-FRI`).
+- **Stored schedules follow at once.** When the scheduler starts, it works
+  out again the next run of every enabled cron schedule that is not yet due,
+  and logs each one it moves. A schedule that is already due at that moment
+  runs once, as an overdue schedule does.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

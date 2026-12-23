@@ -2367,10 +2367,14 @@ pub async fn process_workflow_event(
                         .get(&a.key)
                         .and_then(|s| s.signal_data.clone());
 
-                    // Copy streaming config from activity definition into settings
+                    // Copy streaming config from activity definition into
+                    // settings, and give an activity without a retry policy
+                    // of its own the workflow's `max_retries` (#87): the
+                    // queue takes the number of tries from `settings.retry`
                     let settings = {
                         let mut s = a.settings.clone().unwrap_or_default();
                         s.streaming = a.streaming.clone();
+                        s.retry = definition.retry_policy_for(a);
                         Some(s)
                     };
 
