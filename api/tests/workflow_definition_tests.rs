@@ -251,6 +251,61 @@ async fn test_deploy_invalid_workflow(pool: PgPool) {
     assert!(details_str.contains("not found") || details_str.contains("step2"));
 }
 
+/// #87: a key that a definition does not have is refused with a 422 that
+/// names it, and nothing is stored
+#[sqlx::test(migrations = "../migrations")]
+async fn test_deploy_workflow_with_unknown_keys(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_valid_token(&server).await;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
+
+    // `timeout` and `max_retries` were accepted and did nothing
+    let definition = json!({
+        "name": "test_workflow_unknown_keys",
+        "description": "Never kept",
+        "activities": [
+            {
+                "key": "step1",
+                "worker": "test",
+                "activity_name": "task1",
+                "settings": {"timeout": 30, "max_retries": 0}
+            }
+        ]
+    });
+
+    let response = server
+        .post("/api/v1/workflow_definitions")
+        .add_header(
+            HeaderName::from_static("authorization"),
+            authorization.clone(),
+        )
+        .json(&definition)
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let body: serde_json::Value = response.json();
+    assert_eq!(body["error"]["code"], "VALIDATION_ERROR");
+    let field_errors = &body["error"]["details"]["field_errors"];
+    let said = |field: &str| serde_json::to_string(&field_errors[field]).unwrap();
+
+    assert!(
+        said("definition").contains("Unknown key 'description' in a workflow definition"),
+        "{body}"
+    );
+    let settings = said("activity.step1.settings");
+    assert!(settings.contains("Unknown key 'timeout'"), "{body}");
+    assert!(settings.contains("timeout_seconds"), "{body}");
+    assert!(settings.contains("Unknown key 'max_retries'"), "{body}");
+
+    // Refused whole: no version of it exists
+    let response = server
+        .get("/api/v1/workflow_definitions/test_workflow_unknown_keys")
+        .add_header(HeaderName::from_static("authorization"), authorization)
+        .await;
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+}
+
 #[sqlx::test(migrations = "../migrations")]
 async fn test_deploy_workflow_with_cycle(pool: PgPool) {
     let server = setup_test_server(pool).await;

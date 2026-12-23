@@ -953,10 +953,9 @@ mod tests {
     }
 
     fn refused(expression: &str) -> String {
-        match validate_cadence(Some(expression), None, None) {
-            Err(ScheduleError::Invalid(message)) => message,
-            other => panic!("'{}' should be refused, got {:?}", expression, other),
-        }
+        validate_cadence(Some(expression), None, None)
+            .expect_err(expression)
+            .to_string()
     }
 
     // #86: the day of the week of a five-field expression is crontab's

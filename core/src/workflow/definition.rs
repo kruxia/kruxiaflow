@@ -4374,4 +4374,488 @@ activities:
         .unwrap();
         assert_eq!(back_edges(&definition), vec![pair("draft", "review")]);
     }
+
+    // #87: keys a definition does not have, and the workflow's `max_retries`
+
+    /// What a definition is refused with, by field. One that cannot be read
+    /// at all is reported under `definition`, which is where the API puts it.
+    fn refusals(
+        parsed: Result<WorkflowDefinition, ValidationError>,
+    ) -> HashMap<String, Vec<String>> {
+        match parsed.expect_err("the definition should be refused") {
+            ValidationError::MultipleErrors(errors) => errors.errors().clone(),
+            ValidationError::SingleError(message) => {
+                HashMap::from([("definition".to_string(), vec![message])])
+            }
+        }
+    }
+
+    /// Everything said under `field`, or nothing
+    fn said(errors: &HashMap<String, Vec<String>>, field: &str) -> String {
+        errors
+            .get(field)
+            .map(|messages| messages.join("\n"))
+            .unwrap_or_default()
+    }
+
+    fn fields(errors: &HashMap<String, Vec<String>>) -> Vec<&str> {
+        let mut fields: Vec<&str> = errors.keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// The definition of #87: both settings were accepted and did nothing
+    #[test]
+    fn test_settings_that_do_not_exist_are_refused() {
+        let errors = refusals(WorkflowDefinition::from_yaml(
+            r#"
+name: ignored_settings
+activities:
+  - key: step
+    activity_name: echo
+    settings:
+      timeout: 30
+      max_retries: 0
+"#,
+        ));
+
+        assert_eq!(fields(&errors), ["activity.step.settings"]);
+        let messages = &errors["activity.step.settings"];
+        assert_eq!(messages.len(), 2, "{messages:?}");
+
+        let timeout = messages
+            .iter()
+            .find(|m| m.contains("'timeout'"))
+            .expect("an error that names `timeout`");
+        assert!(
+            timeout.starts_with(
+                "Unknown key 'timeout' in an activity's settings. The keys it can have are: "
+            ),
+            "{timeout}"
+        );
+        assert!(timeout.contains("timeout_seconds"), "{timeout}");
+
+        // `max_retries` is a setting of the workflow: the error says what to
+        // write on an activity
+        let max_retries = messages
+            .iter()
+            .find(|m| m.contains("'max_retries'"))
+            .expect("an error that names `max_retries`");
+        assert!(max_retries.ends_with(MAX_RETRIES_HINT), "{max_retries}");
+    }
+
+    /// One wrong key at each place a definition has fixed keys: every one is
+    /// reported, under the field it was written in
+    #[test]
+    fn test_unknown_key_is_refused_wherever_it_is_written() {
+        let errors = refusals(WorkflowDefinition::from_yaml(
+            r#"
+name: every_level
+summary: Never kept
+settings:
+  retries: 2
+  budget:
+    limit: 1.00
+    limit_usd: 1.00
+activities:
+  - key: first
+    activity_name: echo
+    priority: 5
+    streaming:
+      enabled: true
+      enable: true
+    outputs:
+      - name: result
+        output_type: value
+    settings:
+      timeout_secs: 30
+      retry:
+        max_attempts: 2
+        attempts: 2
+      budget:
+        limit: 0.50
+        on_exceeded: abort
+      wait_for_signal:
+        event_name: approved
+        event: approved
+  - key: second
+    activity_name: echo
+    depend_on: [first]
+    depends_on:
+      - activity_key: first
+        when: "{{ first.status == 'completed' }}"
+    dependency_of:
+      - activity_key: third
+        unless: "{{ first.status == 'failed' }}"
+  - key: third
+    activity_name: echo
+"#,
+        ));
+
+        let expected = [
+            ("activity.first", "priority", "an activity"),
+            ("activity.first.outputs", "output_type", "an output"),
+            (
+                "activity.first.settings",
+                "timeout_secs",
+                "an activity's settings",
+            ),
+            ("activity.first.settings.budget", "on_exceeded", "`budget`"),
+            ("activity.first.settings.retry", "attempts", "`retry`"),
+            (
+                "activity.first.settings.wait_for_signal",
+                "event",
+                "`wait_for_signal`",
+            ),
+            ("activity.first.streaming", "enable", "`streaming`"),
+            ("activity.second", "depend_on", "an activity"),
+            (
+                "activity.second.dependency_of",
+                "unless",
+                "an entry of `dependency_of`",
+            ),
+            (
+                "activity.second.depends_on",
+                "when",
+                "an entry of `depends_on`",
+            ),
+            ("definition", "summary", "a workflow definition"),
+            ("settings", "retries", "a workflow's settings"),
+            ("settings.budget", "limit_usd", "`budget`"),
+        ];
+        assert_eq!(
+            fields(&errors),
+            expected.map(|(field, _, _)| field),
+            "{errors:#?}"
+        );
+        for (field, key, what) in expected {
+            let message = said(&errors, field);
+            assert!(
+                message.starts_with(&format!(
+                    "Unknown key '{key}' in {what}. The keys it can have are: "
+                )),
+                "{field}: {message}"
+            );
+        }
+    }
+
+    /// A key that exists somewhere else, or that the server sets, gets a
+    /// sentence that says where it goes
+    #[test]
+    fn test_unknown_key_that_belongs_elsewhere_says_where() {
+        let said_for = |top: &str, on_activity: &str, in_settings: &str| {
+            let yaml = format!(
+                "name: misplaced\n{top}activities:\n  - key: step\n    activity_name: echo\n\
+                 {on_activity}    settings:\n      timeout_seconds: 30\n{in_settings}"
+            );
+            let errors = refusals(WorkflowDefinition::from_yaml(&yaml));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            errors
+                .into_values()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // At the top: what an exported definition carries, and `description`
+        for key in ["version", "created_at"] {
+            let message = said_for(&format!("{key}: \"1\"\n"), "", "");
+            assert!(message.ends_with("leave them out"), "{message}");
+        }
+        let message = said_for("description: What it does\n", "", "");
+        assert!(message.ends_with("make it a comment"), "{message}");
+
+        // A setting written on the activity
+        let message = said_for("", "    timeout_seconds: 30\n", "");
+        assert!(
+            message.ends_with("`timeout_seconds` belongs under the activity's `settings`"),
+            "{message}"
+        );
+        let message = said_for("", "    max_retries: 2\n", "");
+        assert!(message.ends_with(MAX_RETRIES_HINT), "{message}");
+
+        // An activity's own key written under its settings. `streaming` is a
+        // field of the settings a worker receives, and is refused all the same
+        for key in ["iteration_scoped", "streaming"] {
+            let message = said_for("", "", &format!("      {key}: true\n"));
+            assert!(
+                message.starts_with(&format!("Unknown key '{key}' in an activity's settings.")),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!(
+                    "`{key}` is set on the activity itself, beside `settings`"
+                )),
+                "{message}"
+            );
+            assert!(
+                !message.contains(&format!(" {key},")),
+                "`{key}` is offered as a setting: {message}"
+            );
+        }
+
+        // A key that exists nowhere gets the list and no more
+        let message = said_for("", "", "      bogus: true\n");
+        assert!(
+            !message.contains("beside") && !message.contains("max_attempts"),
+            "{message}"
+        );
+    }
+
+    /// The keys the server computes are accepted, since an exported
+    /// definition has them, but they are not offered as keys to write
+    #[test]
+    fn test_computed_keys_are_accepted_and_not_offered() {
+        let source = |extra: &str| {
+            format!(
+                r#"
+name: computed
+activities:
+  - key: draft
+    activity_name: echo
+    is_loop_activity: true
+    iteration_limit: 3
+{extra}    depends_on:
+      - activity_key: draft
+        conditions: ["{{{{ draft.done == false }}}}"]
+        is_back_edge: true
+"#
+            )
+        };
+        WorkflowDefinition::from_yaml(&source("")).expect("computed keys are accepted");
+
+        let errors = refusals(WorkflowDefinition::from_yaml(&source(
+            "    looping: true\n",
+        )));
+        let message = said(&errors, "activity.draft");
+        assert!(message.contains("iteration_limit"), "{message}");
+        assert!(!message.contains("is_loop_activity"), "{message}");
+
+        let errors = refusals(WorkflowDefinition::from_yaml(
+            &source("").replace("is_back_edge: true", "back_edge: true"),
+        ));
+        let message = said(&errors, "activity.draft.depends_on");
+        assert!(message.contains("activity_key, conditions"), "{message}");
+        assert!(!message.contains("is_back_edge"), "{message}");
+    }
+
+    /// Every key a definition has, in its short and long forms, with
+    /// parameters that look like settings
+    const EVERY_KEY: &str = r#"
+name: every_key
+settings:
+  timeout: 3600
+  max_retries: 2
+  budget:
+    limit: 5.00
+    action: abort
+activities:
+  - key: first
+    worker: std
+    activity_name: echo
+    parameters:
+      timeout: 30
+      max_retries: 9
+      settings: {anything: [1, {goes: here}]}
+    outputs:
+      - result
+      - name: report
+        type: file
+    iteration_scoped: true
+    streaming: true
+    settings:
+      timeout_seconds: 30
+      retry:
+        max_attempts: 3
+        strategy: fixed
+        base_seconds: 1
+        factor: 2.0
+        max_seconds: 10
+      budget:
+        limit: 1.00
+        action: continue
+      cache: true
+      cache_ttl: 60
+      delay: 1s
+    dependency_of:
+      - second
+  - key: second
+    activity_name: echo
+    iteration_limit: 3
+    streaming:
+      enabled: true
+    depends_on:
+      - activity_key: second
+        conditions: ["{{ second.done == false }}"]
+    settings:
+      iteration_limit: 3
+      scheduled_for: "2030-01-01T00:00:00Z"
+      wait_for_signal:
+        event_name: approved
+        timeout_seconds: 60
+        on_timeout: continue
+        hold_early: true
+  - key: third
+    activity_name: echo
+    depends_on:
+      - activity_key: second
+        condition: "{{ second.status == 'completed' }}"
+"#;
+
+    #[test]
+    fn test_definition_with_every_key_is_accepted() {
+        let definition = WorkflowDefinition::from_yaml(EVERY_KEY).expect("every key exists");
+
+        // Nothing written was dropped on the way in
+        let activity = |key: &str| {
+            definition
+                .activities
+                .iter()
+                .find(|activity| activity.key == key)
+                .unwrap()
+        };
+        let first = activity("first");
+        let parameters = first.parameters.as_ref().unwrap();
+        assert_eq!(parameters["max_retries"], serde_json::json!(9));
+        assert_eq!(first.settings.as_ref().unwrap().cache_ttl, Some(60));
+        assert!(first.streaming.is_enabled());
+        let second = activity("second");
+        assert!(second.streaming.is_enabled());
+        assert!(second.is_loop_activity);
+    }
+
+    /// What the server writes it also reads: a definition serialized from
+    /// its structs has no key that is refused
+    #[test]
+    fn test_serialized_definition_is_accepted() {
+        let definition = WorkflowDefinition::from_yaml(EVERY_KEY).unwrap();
+
+        let json = definition.to_json().unwrap();
+        WorkflowDefinition::from_json(&json).expect("its own JSON is accepted");
+        let yaml = definition.to_yaml().unwrap();
+        WorkflowDefinition::from_yaml(&yaml).expect("its own YAML is accepted");
+    }
+
+    #[test]
+    fn test_unknown_key_is_refused_in_json() {
+        let errors = refusals(WorkflowDefinition::from_json(
+            r#"{
+                "name": "from_json",
+                "activities": [
+                    {"key": "step", "activity_name": "echo", "settings": {"timeout": 30}}
+                ]
+            }"#,
+        ));
+        assert!(
+            said(&errors, "activity.step.settings").contains("Unknown key 'timeout'"),
+            "{errors:#?}"
+        );
+    }
+
+    /// Unknown keys are reported with what validation finds, not before it
+    #[test]
+    fn test_unknown_keys_are_reported_with_validation_errors() {
+        let errors = refusals(WorkflowDefinition::from_yaml(
+            r#"
+name: two_problems
+activities:
+  - key: step
+    activity_name: echo
+    retries: 2
+    depends_on: [missing]
+"#,
+        ));
+        assert_eq!(
+            fields(&errors),
+            ["activity.step", "activity.step.depends_on"],
+            "{errors:#?}"
+        );
+        assert!(said(&errors, "activity.step").contains("Unknown key 'retries'"));
+        assert!(said(&errors, "activity.step.depends_on").contains("missing"));
+    }
+
+    /// A known key with a value of the wrong kind is a parse error, as it
+    /// was: the check for unknown keys does not come into it
+    #[test]
+    fn test_wrong_type_is_a_parse_error() {
+        let errors = refusals(WorkflowDefinition::from_yaml(
+            r#"
+name: wrong_type
+activities:
+  - key: step
+    activity_name: echo
+    settings:
+      cache: {enabled: true}
+"#,
+        ));
+        let message = said(&errors, "definition");
+        assert!(message.starts_with("Failed to parse YAML"), "{message}");
+        assert!(message.contains("settings.cache"), "{message}");
+    }
+
+    #[test]
+    fn test_field_names_are_the_keys_serde_reads() {
+        // Under the names a definition writes them with, not the fields'
+        assert!(field_names::<ActivityDefinition>().contains(&"outputs"));
+        assert!(!field_names::<ActivityDefinition>().contains(&"output_definitions"));
+        assert_eq!(
+            field_names::<WorkflowDefinition>(),
+            ["name", "activities", "settings"]
+        );
+        assert_eq!(field_names::<StreamingOptions>(), ["enabled"]);
+
+        // Something that is not read as a struct has none
+        assert!(field_names::<String>().is_empty());
+        assert!(field_names::<Vec<ActivityDefinition>>().is_empty());
+    }
+
+    /// The retry policy an activity is queued with
+    #[test]
+    fn test_workflow_max_retries_is_the_default_for_activities_without_retry() {
+        let policy = |workflow_settings: &str, activity_settings: &str| {
+            let definition = WorkflowDefinition::from_yaml(&format!(
+                "name: retries\n{workflow_settings}activities:\n  - key: step\n    \
+                 activity_name: echo\n{activity_settings}"
+            ))
+            .unwrap();
+            definition.retry_policy_for(&definition.activities[0])
+        };
+        let max_retries = |n: &str| format!("settings:\n  max_retries: {n}\n");
+        const OWN_RETRY: &str =
+            "    settings:\n      retry:\n        max_attempts: 5\n        strategy: fixed\n";
+
+        // The definition gives neither: the queue's default applies
+        assert!(policy("", "").is_none());
+        assert!(policy("settings:\n  timeout: 60\n", "").is_none());
+        assert!(policy("", "    settings:\n      timeout_seconds: 30\n").is_none());
+
+        // `max_retries` counts the tries after the first; the backoff is the
+        // default one
+        let inherited = policy(&max_retries("2"), "").expect("a policy");
+        assert_eq!(inherited.max_attempts, 3);
+        let default = RetryPolicy::default();
+        assert_eq!(inherited.strategy, default.strategy);
+        assert_eq!(inherited.base_seconds, default.base_seconds);
+        assert_eq!(inherited.factor, default.factor);
+        assert_eq!(inherited.max_seconds, default.max_seconds);
+
+        // No retries is one try
+        assert_eq!(policy(&max_retries("0"), "").unwrap().max_attempts, 1);
+
+        // Settings without `retry` still take the workflow's
+        let with_timeout = policy(
+            &max_retries("1"),
+            "    settings:\n      timeout_seconds: 30\n",
+        );
+        assert_eq!(with_timeout.unwrap().max_attempts, 2);
+
+        // An activity's own `retry` is used whole
+        let own = policy(&max_retries("0"), OWN_RETRY).unwrap();
+        assert_eq!(own.max_attempts, 5);
+        assert_eq!(own.strategy, BackoffStrategy::Fixed);
+
+        // The largest `max_retries` does not wrap around to no tries
+        let most = policy(&max_retries("4294967295"), "").unwrap();
+        assert_eq!(most.max_attempts, u32::MAX);
+    }
 }
