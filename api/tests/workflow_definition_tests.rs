@@ -908,3 +908,153 @@ async fn test_deploy_complex_workflow_with_dependencies(pool: PgPool) {
     assert_eq!(get_body.activities[1].key, "authorize_card");
     assert_eq!(get_body.activities[2].key, "capture_payment");
 }
+
+/// GET returns the definition's settings as they were deployed (#93): what
+/// comes back, without the server's own `version` and `created_at`, is the
+/// definition, and deploying it again changes nothing
+#[sqlx::test(migrations = "../migrations")]
+async fn test_get_workflow_definition_returns_settings(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_valid_token(&server).await;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
+
+    let settings = json!({
+        "timeout": 600,
+        "max_retries": 1,
+        "budget": {"limit": "2.50", "action": "abort"},
+        "success": {"all_of": ["report"], "any_of": ["best", "fallback"]}
+    });
+    let definition = json!({
+        "name": "test_workflow_get_settings",
+        "settings": settings,
+        "activities": [
+            {"key": "best", "worker": "test", "activity_name": "ask"},
+            {
+                "key": "fallback",
+                "worker": "test",
+                "activity_name": "ask",
+                "depends_on": [
+                    {"activity_key": "best", "conditions": ["{{best.status == 'failed'}}"]}
+                ]
+            },
+            {
+                "key": "report",
+                "worker": "test",
+                "activity_name": "report",
+                "depends_on": [
+                    {"activity_key": "best", "conditions": ["{{best.status == 'completed'}}"]},
+                    {
+                        "activity_key": "fallback",
+                        "conditions": ["{{fallback.status == 'completed'}}"]
+                    }
+                ]
+            }
+        ]
+    });
+
+    let deployed = server
+        .post("/api/v1/workflow_definitions")
+        .add_header(
+            HeaderName::from_static("authorization"),
+            authorization.clone(),
+        )
+        .json(&definition)
+        .await;
+    assert_eq!(deployed.status_code(), StatusCode::CREATED);
+    let deployed: DeployWorkflowDefinitionResponse = deployed.json();
+
+    // The latest version, and the same version asked for by name
+    for path in [
+        "/api/v1/workflow_definitions/test_workflow_get_settings".to_string(),
+        format!(
+            "/api/v1/workflow_definitions/test_workflow_get_settings?version={}",
+            deployed.version
+        ),
+    ] {
+        let response = server
+            .get(&path)
+            .add_header(
+                HeaderName::from_static("authorization"),
+                authorization.clone(),
+            )
+            .await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: serde_json::Value = response.json();
+        assert_eq!(body["settings"], settings, "{path}");
+    }
+
+    // What GET returned is the definition: deployed again, nothing changes
+    let response = server
+        .get("/api/v1/workflow_definitions/test_workflow_get_settings")
+        .add_header(
+            HeaderName::from_static("authorization"),
+            authorization.clone(),
+        )
+        .await;
+    let mut returned: serde_json::Value = response.json();
+    let returned = returned.as_object_mut().unwrap();
+    returned.remove("version");
+    returned.remove("created_at");
+
+    let again = server
+        .post("/api/v1/workflow_definitions")
+        .add_header(HeaderName::from_static("authorization"), authorization)
+        .json(&returned)
+        .await;
+    assert_eq!(again.status_code(), StatusCode::OK, "{}", again.text());
+    let again: DeployWorkflowDefinitionResponse = again.json();
+    assert_eq!(again.unchanged, Some(true));
+    assert_eq!(again.version, deployed.version);
+}
+
+/// Each setting comes back alone, and a definition with none has no
+/// `settings` key (#93)
+#[sqlx::test(migrations = "../migrations")]
+async fn test_get_workflow_definition_returns_each_setting(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_valid_token(&server).await;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
+
+    let cases = [
+        ("timeout", Some(json!({"timeout": 30}))),
+        ("max_retries", Some(json!({"max_retries": 0}))),
+        (
+            "budget",
+            Some(json!({"budget": {"limit": "1.00", "action": "continue"}})),
+        ),
+        ("success", Some(json!({"success": {"any_of": ["step1"]}}))),
+        ("none", None),
+    ];
+
+    for (case, settings) in cases {
+        let name = format!("test_workflow_get_setting_{case}");
+        let mut definition = json!({
+            "name": name,
+            "activities": [{"key": "step1", "worker": "test"}]
+        });
+        if let Some(settings) = &settings {
+            definition["settings"] = settings.clone();
+        }
+
+        let deployed = server
+            .post("/api/v1/workflow_definitions")
+            .add_header(
+                HeaderName::from_static("authorization"),
+                authorization.clone(),
+            )
+            .json(&definition)
+            .await;
+        assert_eq!(deployed.status_code(), StatusCode::CREATED, "{case}");
+
+        let response = server
+            .get(&format!("/api/v1/workflow_definitions/{name}"))
+            .add_header(
+                HeaderName::from_static("authorization"),
+                authorization.clone(),
+            )
+            .await;
+        assert_eq!(response.status_code(), StatusCode::OK, "{case}");
+        let body: serde_json::Value = response.json();
+        assert_eq!(body.get("settings"), settings.as_ref(), "{case}");
+    }
+}

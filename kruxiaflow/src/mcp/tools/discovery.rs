@@ -47,9 +47,10 @@ pub struct ListWorkflowDefinitions {
     name = "get_workflow_definition",
     description = "Get the full structure of a deployed workflow definition.\n\
         \n\
-        Returns all activities, their dependencies (depends_on), settings (retry, timeout, \
-        budget), and other configuration. If no version is specified, returns the latest \
-        deployed version.\n\
+        Returns the workflow's own settings (timeout, max_retries, budget, and success: \
+        the activities whose completion makes the workflow a success), and all activities \
+        with their dependencies (depends_on), settings (retry, timeout, budget), and other \
+        configuration. If no version is specified, returns the latest deployed version.\n\
         \n\
         When to use: After list_workflow_definitions to inspect a specific workflow before \
         submitting it, or to understand its structure for monitoring.",
@@ -612,12 +613,19 @@ pub async fn run_get_workflow_definition(
             let activities: serde_json::Value = serde_json::to_value(&def.activities)
                 .map_err(|e| CallToolError::from_message(format!("Serialization error: {e}")))?;
 
-            serde_json::json!({
+            let mut response = serde_json::json!({
                 "name": def.name,
                 "version": def.version,
                 "activities": activities,
                 "created_at": def.created_at.to_rfc3339(),
-            })
+            });
+            // The workflow's own settings, left out when it has none
+            if let Some(settings) = &def.settings {
+                response["settings"] = serde_json::to_value(settings).map_err(|e| {
+                    CallToolError::from_message(format!("Serialization error: {e}"))
+                })?;
+            }
+            response
         }
         None => {
             let version_label = params.version.as_deref().unwrap_or("latest");
@@ -812,6 +820,116 @@ pub async fn run_check_system_health(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_json(result: &CallToolResult) -> serde_json::Value {
+        let text_content = result.content[0].as_text_content().unwrap();
+        serde_json::from_str(&text_content.text).unwrap()
+    }
+
+    async fn deploy(pool: &PgPool, yaml: &str) {
+        let definition = kruxiaflow_core::workflow::WorkflowDefinition::from_yaml(yaml).unwrap();
+        kruxiaflow_core::WorkflowDefinitionRepository::new(pool.clone())
+            .store(definition)
+            .await
+            .unwrap();
+    }
+
+    /// The tool returns the workflow's own settings as they were deployed (#93)
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_get_workflow_definition_returns_settings(pool: PgPool) {
+        deploy(
+            &pool,
+            r#"
+name: with_settings
+settings:
+  timeout: 600
+  max_retries: 1
+  budget:
+    limit: 2.50
+    action: abort
+  success:
+    all_of: [report]
+activities:
+  - key: report
+    worker: w
+    activity_name: report
+"#,
+        )
+        .await;
+
+        let result = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "with_settings".to_string(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        let body = extract_json(&result);
+
+        assert_eq!(body["name"], "with_settings");
+        assert_eq!(body["activities"][0]["key"], "report");
+        let settings = &body["settings"];
+        assert_eq!(settings["timeout"], 600);
+        assert_eq!(settings["max_retries"], 1);
+        assert_eq!(settings["budget"]["action"], "abort");
+        assert_eq!(
+            settings["budget"]["limit"]
+                .to_string()
+                .trim_matches('"')
+                .parse::<f64>()
+                .unwrap(),
+            2.5
+        );
+        assert_eq!(
+            settings["success"],
+            serde_json::json!({"all_of": ["report"]})
+        );
+
+        // The same by version
+        let version = body["version"].as_str().unwrap().to_string();
+        let by_version = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "with_settings".to_string(),
+                version: Some(version),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(extract_json(&by_version)["settings"], *settings);
+    }
+
+    /// A definition with no settings has no `settings` key (#93)
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_get_workflow_definition_without_settings(pool: PgPool) {
+        deploy(
+            &pool,
+            r#"
+name: without_settings
+activities:
+  - key: report
+    worker: w
+    activity_name: report
+"#,
+        )
+        .await;
+
+        let result = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "without_settings".to_string(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        let body = extract_json(&result);
+
+        assert_eq!(body["name"], "without_settings");
+        assert!(body.get("settings").is_none());
+    }
 
     #[test]
     fn test_list_activities_returns_correct_count() {

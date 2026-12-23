@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`GET /api/v1/workflow_definitions/{name}` returns the definition's
+  settings** ([#93](https://github.com/kruxia/kruxiaflow/issues/93)). The
+  response left them out, so a definition deployed with a `timeout`,
+  `max_retries`, a `budget` or a `success` setting read back as if it had
+  none, and deploying what came back deployed a different workflow.
+  - `settings` holds what the definition set, as it was deployed; a
+    definition with no settings has no `settings` key.
+  - Without `version` and `created_at`, which are the server's, the response
+    is the definition: deploying it again answers `"unchanged": true`.
+  - The MCP tool `get_workflow_definition` returns them too.
+
 ## [0.15.0] - 2026-12-23
 
 ### Added
