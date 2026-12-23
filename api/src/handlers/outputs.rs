@@ -700,11 +700,11 @@ mod tests {
             _activity_key: &str,
             _filename: &str,
         ) -> Result<bool, StorageError> {
-            Ok(false)
+            Err(StorageError::IoError(std::io::Error::other("refused")))
         }
 
         async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<u64, StorageError> {
-            Ok(0)
+            Err(StorageError::IoError(std::io::Error::other("refused")))
         }
 
         async fn get_file_reference(
@@ -763,5 +763,49 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_file_that_is_not_there(pool: PgPool) {
+        // MockWorkflowStorage has no files
+        let state = setup_test_state(pool);
+
+        let result = delete_activity_file(
+            State(state),
+            Extension(test_claims()),
+            Path((
+                Uuid::now_v7(),
+                "step1".to_string(),
+                "missing.txt".to_string(),
+            )),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_file_storage_error(pool: PgPool) {
+        let state = setup_error_storage_state(pool);
+
+        let result = delete_activity_file(
+            State(state),
+            Extension(test_claims()),
+            Path((Uuid::now_v7(), "step1".to_string(), "test.txt".to_string())),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::InternalError(_))));
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_workflow_files_storage_error(pool: PgPool) {
+        let state = setup_error_storage_state(pool);
+
+        let result =
+            delete_workflow_files(State(state), Extension(test_claims()), Path(Uuid::now_v7()))
+                .await;
+
+        assert!(matches!(result, Err(AppError::InternalError(_))));
     }
 }
