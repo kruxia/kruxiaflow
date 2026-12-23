@@ -122,6 +122,9 @@ flowchart TB
 *File Management*:
 - `GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/output` - Get activity output with file list
 - `GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Download activity file
+- `POST /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Upload activity file
+- `DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Delete activity file
+- `DELETE /api/v1/workflows/{workflow_id}/files` - Delete all of a workflow's files
 
 **WebSocket Token Streaming**:
 
@@ -1080,10 +1083,17 @@ Downstream activities reference artifacts using special template syntax:
    Authorization: Bearer {token}
    ```
 
-4. **Cleanup**: Files deleted when workflow completes or expires
-   - Configurable retention period per workflow
-   - Automatic cleanup via background job
-   - CASCADE delete when workflow is deleted
+4. **Removal**: Files are kept until a client deletes them
+   ```http
+   DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}
+   DELETE /api/v1/workflows/{workflow_id}/files
+   Authorization: Bearer {token}
+   ```
+   - Kruxia Flow never removes a file itself: not when the workflow ends, and not after any period. A client that wants a retention period keeps it, and deletes the files when it is over
+   - The first request removes one file (204, or 404 if there is none); the second removes every file of the workflow and answers with how many there were
+   - The workflow, its events and its outputs are kept. An output that names a deleted file still names it, and a download of it answers 404
+   - Any valid token may delete any workflow's files, as it may read or replace them: tokens carry no scopes and a workflow has no owner
+   - Retention by the engine is postponed: see [post-mvp.md](post-mvp.md#retention-of-workflow-files)
 
 See [File Management](#file-management-external-workers) for complete API documentation.
 
@@ -1105,9 +1115,6 @@ KRUXIAFLOW_STORAGE_S3_PREFIX=kruxiaflow/artifacts   # optional key prefix
 # Post-MVP: Local filesystem
 KRUXIAFLOW_STORAGE_PROVIDER=filesystem
 KRUXIAFLOW_STORAGE_FILESYSTEM_PATH=/var/lib/kruxiaflow/artifacts
-
-# Default retention (all providers)
-KRUXIAFLOW_ARTIFACT_RETENTION_DAYS=7
 ```
 
 **Storage Backend Comparison**:
@@ -1122,7 +1129,7 @@ KRUXIAFLOW_ARTIFACT_RETENTION_DAYS=7
 - **Uploads stream**: files under 8 MiB are written with one PUT; larger files use multipart upload (8 MiB parts, 2 in flight), so memory per upload stays around 24 MiB regardless of file size. A failed upload stream aborts its multipart upload.
 - **Each upload writes a new object** (keyed by a fresh UUIDv7 `upload_id`), then the metadata row is switched to it and the replaced object is deleted. A row therefore always describes exactly the object it names, and a download that races an overwrite gets either the whole old file or the whole new one.
 - **Key segments are percent-encoded**, so an activity key or filename containing `/` cannot collide with another file.
-- **Deletes remove the row first**, then the object. If the object delete fails, the result is an unreferenced object (storage cost, logged as a warning) rather than a row pointing at a missing object.
+- **Deletes remove the object first, then the row.** If the object store refuses, the row stays and the delete can be asked for again; the other order would leave an object that no row names and no request can remove. If removing the row fails after the object is gone, the row names a missing object (a download of it fails) until the delete is asked for again, which then succeeds: a missing object counts as deleted. No transaction is open while the object store is called, since it can retry for minutes. Replacing a file keeps the other order (new object, row switched, old object deleted), so a failed delete there leaves an unreferenced object, logged as a warning.
 - **Switching providers strands nothing**: the s3 provider reads and deletes Large Object rows written by the postgresql provider, and overwriting such a file moves it to S3 and unlinks the Large Object. Going back, the postgresql provider reports files stored in S3 as `WrongProvider` errors rather than corrupting them.
 - **Recommended bucket lifecycle rule**: abort incomplete multipart uploads after a day, so a process that dies mid-upload leaves nothing behind.
 - **IAM permissions needed**: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` on the bucket (or prefix).
@@ -1134,7 +1141,7 @@ PostgreSQL provides a Large Objects API specifically for binary data:
 - Transactional (ACID guarantees)
 - Efficient streaming (read/write in chunks)
 - Up to 2GB per object (sufficient for most workflows)
-- Automatic cleanup via `lo_unlink()`
+- Removed with `lo_unlink()`, in the transaction that deletes or replaces the file's row
 
 Schema stores reference to large object:
 ```sql
@@ -1267,7 +1274,7 @@ activities:
 - ✅ **Storage Backend**: Files stored in WorkflowStorage (PostgreSQL Large Objects by default, or S3-compatible object storage)
 - ✅ **HTTP Integration**: HTTP activities support file download (GET) and upload (POST multipart/form-data)
 - ✅ **Streaming**: Large files handled via streaming (no full memory load)
-- ✅ **Automatic Cleanup**: Files automatically deleted when workflow completes
+- ✅ **Removal on request**: A file, or all of a workflow's files, is deleted with `DELETE`; nothing is deleted automatically
 
 **Parallel File Processing** (Example 3):
 ```yaml
@@ -3396,8 +3403,6 @@ pub trait WorkflowStorage: Send + Sync {
         &self,
         workflow_id: Uuid,
     ) -> Result<Vec<StoredArtifact>>;
-
-    async fn cleanup_expired(&self) -> Result<usize>;
 }
 
 pub struct PostgresStorage { /* ... */ }      // MVP: PostgreSQL Large Objects
