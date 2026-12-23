@@ -528,9 +528,9 @@ fn test_private_key_pkcs1() -> String {
     include_str!("private-pkcs1.pem").to_string()
 }
 
-/// The public half of some other key
+/// The public half of some other key, whose private half was not kept
 fn another_public_key() -> String {
-    include_str!("../../docker-keys/public.pem").to_string()
+    include_str!("other-public.pem").to_string()
 }
 
 fn test_claims() -> Claims {
