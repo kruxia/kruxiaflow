@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Given only the private signing key, the server accepts the tokens it
+  issues** ([#63](https://github.com/kruxia/kruxiaflow/issues/63)). The help
+  said the public key is "derived from private key if not provided". It was
+  not: the server started, issued tokens, and answered `401` to every one of
+  them. The public key is now taken from the private key, written as PKCS#8
+  (`BEGIN PRIVATE KEY`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`), so
+  `KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM` can be left out.
+  - **A public key that is not the private key's is refused when the server
+    starts**, with a message that says so. Such a server also issued tokens
+    it then refused. The keys are tried once at start: a token is signed and
+    verified.
 - **A step that picks up a budget refusal runs, and the workflow ends**
   ([#79](https://github.com/kruxia/kruxiaflow/issues/79)). When a budget
   refused an activity before it was scheduled, a dependent whose condition
@@ -26,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `SIGNAL_SUBSCRIPTION_FAILED` for a wait that could not be opened. The
     activity's error message is unchanged. Before, these failures had no
     event at all, and the activity no `completed_at`.
+
+### Upgrading
+
+- **A server whose public key is not its private key's no longer starts.**
+  Until now it started and refused every token it issued. Give the private
+  key's own public key (`openssl rsa -in private.pem -pubout`), or leave
+  `KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM` out. A server given the matching
+  pair, as the Docker Compose file and the deployment guides give it, is
+  not affected.
 
 ## [0.14.0] - 2026-12-22
 
