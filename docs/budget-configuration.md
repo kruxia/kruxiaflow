@@ -19,7 +19,7 @@ Set a total budget limit for the entire workflow in the workflow definition:
 
 ```yaml
 name: content_moderation_pipeline
-description: Multi-step content analysis with budget control
+# Multi-step content analysis with budget control
 
 settings:
   budget:
@@ -354,7 +354,7 @@ Workflow with $1 total budget, abort on exceed:
 
 ```yaml
 name: simple_analysis
-description: Single LLM analysis with budget
+# Single LLM analysis with budget
 
 settings:
   budget:
@@ -384,7 +384,7 @@ Activity with retries and per-activity budget:
 
 ```yaml
 name: retry_with_budget
-description: Retry expensive operation with budget control
+# Retry expensive operation with budget control
 
 activities:
   - key: extract_entities
@@ -417,7 +417,7 @@ Multiple activities with workflow-level budget:
 
 ```yaml
 name: content_pipeline
-description: Multi-step content processing with global budget
+# Multi-step content processing with global budget
 
 settings:
   budget:
@@ -468,7 +468,7 @@ Track costs without enforcement (monitoring):
 
 ```yaml
 name: monitored_pipeline
-description: Track costs but don't enforce limits
+# Track costs but don't enforce limits
 
 settings:
   budget:
@@ -498,7 +498,7 @@ Cost-conscious fallback chain (cheap to expensive):
 
 ```yaml
 name: fallback_with_budget
-description: Try cheap models first, fallback to expensive
+# Try cheap models first, fallback to expensive
 
 settings:
   budget:

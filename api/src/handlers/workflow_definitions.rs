@@ -212,8 +212,8 @@ mod tests {
 name: test-deploy-handler
 activities:
   - key: step1
-    activity_type: std.echo
-    params:
+    activity_name: echo
+    parameters:
       message: hello
 "#;
 
@@ -245,8 +245,8 @@ activities:
         let yaml = r#"
 activities:
   - key: step1
-    activity_type: std.echo
-    params:
+    activity_name: echo
+    parameters:
       message: hello
 "#;
 
@@ -264,8 +264,8 @@ activities:
 name: test-deploy-idempotent
 activities:
   - key: step1
-    activity_type: std.echo
-    params:
+    activity_name: echo
+    parameters:
       message: hello
 "#;
 
@@ -303,8 +303,8 @@ activities:
 name: test-get-latest-handler
 activities:
   - key: step1
-    activity_type: std.echo
-    params:
+    activity_name: echo
+    parameters:
       message: hello
 "#;
         let _ = deploy_workflow_definition(repo, Extension(test_claims()), yaml.to_string())

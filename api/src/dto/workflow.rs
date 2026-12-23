@@ -53,7 +53,9 @@ pub struct WorkflowSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 
-    /// Maximum retry attempts for transient failures
+    /// How many times an activity that has no `retry` of its own is tried
+    /// again after it fails retryably (0: one try and no more). Without it
+    /// the server's default applies (3)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 
@@ -353,7 +355,9 @@ pub struct ActivitySettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_for_signal: Option<WaitForSignalSettings>,
 
-    /// Token streaming configuration
+    /// Token streaming configuration, as the server hands it to a worker.
+    /// Not a setting to write: in a definition `streaming` goes on the
+    /// activity, and under `settings` it is refused
     #[serde(default, skip_serializing_if = "StreamingConfig::is_disabled")]
     pub streaming: StreamingConfig,
 }

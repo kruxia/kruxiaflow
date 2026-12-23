@@ -1158,15 +1158,14 @@ CREATE TABLE workflow_artifacts (
 **Complete ETL Example Using Artifacts**:
 
 ```yaml
-workflow: data_pipeline
-version: "1.0"
-description: "ETL pipeline with large file handling via artifacts"
+name: data_pipeline
+# ETL pipeline with large file handling via artifacts
 
 activities:
   # Step 1: Extract - Download large CSV from external source
   - key: extract_data
     worker: data
-    name: download_file
+    activity_name: download_file
     parameters:
       source_url: "{{ARG.source_url}}"
       artifact_key: "raw_data.csv"
@@ -1180,7 +1179,7 @@ activities:
   # Step 2: Transform - Process the data
   - key: transform_data
     worker: data
-    name: transform_csv
+    activity_name: transform_csv
     parameters:
       # Use artifact reference, not inline data
       input_file: "{{ARTIFACT.extract_data.artifact_ref}}"
@@ -1196,7 +1195,7 @@ activities:
   # Step 3: Validate - Check data quality
   - key: validate_data
     worker: data
-    name: validate_csv
+    activity_name: validate_csv
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       validation_rules: "{{ARG.validation_rules}}"
@@ -1212,7 +1211,7 @@ activities:
   # Step 4: Load - Upload to destination
   - key: load_data
     worker: data
-    name: upload_file
+    activity_name: upload_file
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       destination: "{{ARG.destination_url}}"
@@ -2051,7 +2050,11 @@ Activities can be scheduled for future execution using delays or absolute timest
 A **schedule** is a first-class resource (`/api/v1/schedules`, table
 `workflow_schedules`) that submits a workflow definition on a cadence —
 standard 5-field crontab (optional IANA `timezone`, default UTC) or a fixed
-`interval_seconds`. The scheduler loop runs inside `serve` and the
+`interval_seconds`. A 5-field expression's day of the week is crontab's (0
+and 7 are Sunday, 1 is Monday): the scheduler rewrites it to day names before
+the `cron` crate parses it, because the crate numbers the days from 1 for
+Sunday. A 6- or 7-field expression (leading seconds, optional year) is handed
+to the crate as written and keeps the crate's numbering. The scheduler loop runs inside `serve` and the
 distributed `orchestrator` service (env-gated via
 `KRUXIAFLOW_SCHEDULER_ENABLED`, tick `KRUXIAFLOW_SCHEDULER_TICK_INTERVAL_MS`,
 batch `KRUXIAFLOW_SCHEDULER_BATCH_LIMIT`) and submits through
@@ -2071,6 +2074,9 @@ Semantics:
   previous run is non-terminal; `allow` always submits.
 - Re-enabling a disabled schedule recomputes `next_run_at` (a stale past-due
   time does not fire immediately).
+- When the scheduler starts it recomputes `next_run_at` for every enabled
+  cron schedule that is not yet due, so a time stored by a version that read
+  the expression differently is not kept.
 
 ### Activity Retry (Single Authority)
 
@@ -2094,6 +2100,14 @@ any activity whose budget is already reached, or of an LLM activity that
 would exceed one on its estimate, is withdrawn via
 `ActivityQueue::cancel_pending` and fails permanently, preserving budget
 enforcement on the retry path.
+
+The number of retries comes from the first of these that is given: the
+activity's `settings.retry.max_attempts` (total tries, so one less in the
+`max_retries` column), the workflow's `settings.max_retries`, the server's
+`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES` (3). The orchestrator resolves the
+first two when it schedules an activity
+(`WorkflowDefinition::retry_policy_for`) and queues it with the resulting
+`settings.retry`, so the queue reads one place.
 
 Event dedup is **attempt-aware**: the `workflow_events` unique index includes
 the payload's `attempt`, so each attempt's `ActivityFailed` (and retry
@@ -3844,31 +3858,31 @@ Declarative workflow definitions covering 70-80% of use cases. Activities are de
 
 ```yaml
 name: payment_processing
-description: Process payment with validation and authorization
+# Process payment with validation and authorization
 
 activities:
-  validate_payment:
-    activity: validate_card
+  - key: validate_payment
     worker: payments  # Optional - defaults to "std"
+    activity_name: validate_card
     parameters:
       card_token: "{{INPUT.card_token}}"
     outputs:
       - valid
       - reason
 
-  authorize_card:
-    activity: authorize
+  - key: authorize_card
     worker: payments
+    activity_name: authorize
     parameters:
       card_token: "{{INPUT.card_token}}"
-      authorization_id: "{{validate_payment.authorization_id}}"
     depends_on:
-      - validate_payment:
-          condition: "{{validate_payment.valid}} == true"
+      - activity_key: validate_payment
+        conditions:
+          - "{{validate_payment.valid == true}}"
 
-  capture_payment:
-    activity: capture
+  - key: capture_payment
     worker: payments
+    activity_name: capture
     depends_on:
       - authorize_card
 ```
@@ -3888,8 +3902,8 @@ activities:
 - `llm_prompt`: LLM completions with multi-model fallback, budget awareness, and streaming
 - `email_send`: HTML/text email via SMTP with attachments support
 
-**Activity Settings**:
-- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`)
+**Activity Settings** (`settings:` on an activity):
+- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`). `max_attempts` counts every try, the first included
 - `timeout_seconds`: Activity execution timeout
 - `budget`: A limit of the activity's own (`limit`, `action`); without a limit, makes a `std` activity budgeted (`{}`) or exempts another worker's (`action: continue`)
 - `delay`: Delayed execution for rate limiting (e.g., `"5s"`)
@@ -3907,7 +3921,29 @@ activities:
   checker. Activity timeouts (`timeout_seconds`) and signal waits with a
   timeout still bound their own steps; a signal wait with no timeout lasts
   until its signal arrives or the workflow ends.
+- `max_retries`: How many times an activity that has no `retry` of its own
+  is tried again after it fails retryably; `0` is one try and no more. The
+  delay between tries is the default one (exponential, 2 s doubling, at most
+  300 s). Without it the server's default applies
+  (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
 - `budget`: Workflow-level cost limit (`limit`, `action`)
+
+**Unknown keys are refused.** A definition has the keys `name`, `activities`
+and `settings`. An activity has `key`, `worker`, `activity_name`,
+`parameters`, `outputs`, `depends_on`, `dependency_of`, `settings`,
+`iteration_scoped`, `iteration_limit` and `streaming`; its settings are those
+above with `cache`, `cache_ttl`, `iteration_limit` and `wait_for_signal`. A
+key that is not one of these, or a key that `retry`, `budget`,
+`wait_for_signal`, an entry of `depends_on` or an output doesn't have, fails
+the deployment with a 422 that names the key and the keys that exist. A
+misspelt `depends_on`, `timeout` written for `timeout_seconds`, `max_retries`
+on an activity or a `description` would otherwise be dropped and the
+definition accepted. Only an activity's `parameters` are left to the
+activity. `streaming` is set on the activity and is refused under its
+`settings`, where the orchestrator would overwrite it. The check is made on
+the source of a definition as it is deployed
+(`WorkflowDefinition::from_yaml` / `from_json`), not when a stored
+definition is read, so stored definitions stay readable.
 
 **Iterative Workflows (Loops)**:
 - Loop detection via back-edges in dependency graph
