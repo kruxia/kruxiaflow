@@ -420,6 +420,15 @@ pub fn template_reads(template: &str, path: &str) -> bool {
     })
 }
 
+/// The variable paths `template` reads (`step.status`, `INPUT.publish`), or
+/// `None` if it does not parse. Found the way [`template_reads`] finds them,
+/// with the same limits.
+pub fn template_variables(template: &str) -> Option<std::collections::HashSet<String>> {
+    let env = Environment::new();
+    let tmpl = env.template_from_str(template).ok()?;
+    Some(tmpl.undeclared_variables(true))
+}
+
 /// Check if a string contains template expressions {{...}}
 fn contains_templates(s: &str) -> bool {
     s.contains("{{") && s.contains("}}")

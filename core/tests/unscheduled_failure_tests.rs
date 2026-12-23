@@ -9,6 +9,11 @@
 //! In v0.13.0 the activity was set failed in place: the dependent was never
 //! scheduled and the workflow stayed `running`.
 //!
+//! A step runs after a failure only in a workflow that can still succeed
+//! (#83), so each definition names the failure branch as its success
+//! (`settings.success`), and ends `completed`. Without that setting the
+//! refusal fails the workflow at once: see `workflow_success_tests`.
+//!
 //! In each definition here the failure branch is the refused activity's only
 //! dependent. A sibling that is skipped would hide the fault: a skip makes
 //! the orchestrator evaluate the workflow once more, which schedules the
@@ -47,6 +52,8 @@ settings:
   budget:
     limit: 0.01
     action: abort
+  success:
+    all_of: [first, swept]
 activities:
   - key: first
     worker: w
@@ -83,6 +90,8 @@ settings:
   budget:
     limit: 0.000001
     action: abort
+  success:
+    all_of: [swept]
 activities:
   - key: ask
     activity_name: llm_prompt
@@ -105,6 +114,9 @@ activities:
 /// `gate` waits for a signal before it runs; `swept` picks its failure.
 const SIGNAL_WAIT: &str = r#"
 name: wait_failure_edge
+settings:
+  success:
+    all_of: [swept]
 activities:
   - key: gate
     activity_name: http_request
@@ -300,7 +312,7 @@ impl Run {
     /// events that follow are processed: `swept`, on its failure branch, is
     /// queued, and `refused` failed through one terminal `ActivityFailed`
     /// with `error_code` and was never scheduled. Then `swept` completes and
-    /// the workflow ends as failed.
+    /// the workflow ends as completed: `swept` is what its success needs.
     async fn assert_failure_branch_runs(&self, refused: &str, error_code: &str, error: &str) {
         let state = self.state().await;
         let activity = &state.activities[refused];
@@ -334,8 +346,13 @@ impl Run {
         );
         assert_eq!(
             state.status.to_string(),
-            "failed",
-            "the workflow ends, as failed because an activity failed"
+            "completed",
+            "the workflow ends, as completed: what its success names completed"
+        );
+        assert_eq!(
+            state.activities[refused].status,
+            WorkflowActivityStatus::Failed,
+            "the refused activity is still failed"
         );
     }
 }

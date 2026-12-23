@@ -393,16 +393,19 @@ the limits, so it needs no estimate of what an activity will spend:
   `ActivityFailed` event (`error_code: BUDGET_EXCEEDED`), as a worker's
   failure does (`fail_unscheduled_activity`): the orchestrator does not set
   it failed in place, because only an event starts the evaluation that
-  schedules a step on its failure branch.
+  follows a failure.
   The check comes before the activity takes a held signal or opens a signal
   wait, and again when its wait ends. `llm_prompt` and `embedding` are
   checked on an estimate of their own cost as well, as before.
-- **The rest of the workflow is not touched.** A refused activity is a failed
-  activity: its dependents are skipped by the ordinary dependency evaluation
-  (unless a condition reads its status and picks the failure, #78), activities that do not depend on it
-  are scheduled and run as usual, and the workflow ends as failed when
-  nothing is left. Spending a budget does not fail the workflow, withdraw
-  queued work or close waits.
+- **A refused activity is a failed activity,** and what follows is what
+  follows any failure (see [How a Workflow Ends](#how-a-workflow-ends)).
+  Without `settings.success` the workflow fails with it: nothing more is
+  scheduled, and queued work is withdrawn. With `settings.success`, if what
+  it names can still complete, the workflow carries on: a step whose
+  condition picks the failure runs (it has to be exempt from the budget, or
+  it is refused too), and the refused activity's other dependents are
+  skipped. Spending a budget does not by itself fail a workflow: only the
+  refusal of an activity does.
 - **The action** is the one the activity's own budget states, else the
   workflow's, else `abort`, so a limit given only at submission is enforced.
   A budget with a limit always states one: `BudgetSettings` is deserialized
@@ -1746,6 +1749,98 @@ sqlx::query!(
 - **Batch scheduling**: All ready activities scheduled in single transaction (idempotent via UNIQUE constraint)
 - **AND semantics**: Fan-in activities require ALL unconditional dependencies to be satisfied (not just some)
 
+### How a Workflow Ends
+
+> **Decided 2026-12-23 ([#83](https://github.com/kruxia/kruxiaflow/issues/83), [#78](https://github.com/kruxia/kruxiaflow/issues/78), [#80](https://github.com/kruxia/kruxiaflow/issues/80), [#81](https://github.com/kruxia/kruxiaflow/issues/81)).** These rules are settled. A change that contradicts one of them is not a bug fix or a feature: the rule has to be changed here first, by decision, and only then the code. A proposal that needs an exception to one of them is refused on that ground.
+
+**The rules**
+
+1. **A workflow fails at the moment its success can no longer be reached.** It does not run on to see what else happens.
+2. **A failed workflow is done.** From that moment nothing is scheduled. Nothing runs *because* a workflow failed: there is no failure handler, no cleanup step and no step after the end. What follows a failure belongs to the caller, which reads the workflow's status or lists the workflows that failed.
+3. **What success is, is the definition's to say.**
+   - Without `settings.success`, a workflow has succeeded when no activity failed. So the first activity to fail for good (its retries spent, or refused before it ran) fails the workflow.
+   - With `settings.success`, it has succeeded when every activity `all_of` names completed and, if `any_of` names any, at least one of them did. The failure of an activity the setting does not need is then not the workflow's failure.
+4. **A step conditioned on a failure is a way to still succeed, never a reaction to the workflow's failure.** `{{ step.status == 'failed' }}` runs a fallback while success is in reach. It cannot be used to run something after the workflow has failed, because by then nothing is scheduled.
+5. **A definition with a dependency that can never apply is refused.** A dependency that holds only when its prerequisite failed, where that failure always fails the workflow, is a step that can never run: without `settings.success` every such dependency, and with it one whose prerequisite the setting needs.
+6. **A workflow ends `completed` only when every activity has ended.** It does not end as soon as what its success names has completed.
+7. **The first terminal status stands.** A workflow that failed is not later completed or cancelled, and the other way round.
+
+**What these rule out.** Each of these has been proposed and is not to be built without changing the rules above:
+
+| Proposal                                                              | Why not                                                                                          |
+|-----------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| A handler or step that runs when a workflow fails (`on_failure`, #80) | Rule 2: it is work after the end, with exemptions from the budget, the sweep and the retry rules |
+| A `finally` or cleanup step that runs whatever happened               | Rule 2                                                                                           |
+| Carrying on after a failure and reporting `failed` at the end         | Rule 1: this was the behaviour through 0.14.0, and left a failed workflow doing work             |
+| A failure branch whose job is to record or announce the failure       | Rules 4 and 5, unless the definition names that step as its success                              |
+| `fail_fast` as a setting                                              | Rule 1 is not optional; `settings.success` is how a definition carries on after a failure        |
+| Telling an activity it is on its last attempt (#81)                   | It exists to act on the coming failure from inside the workflow: the caller's job (rule 2)       |
+
+**When an activity fails for good**
+
+```mermaid
+flowchart TB
+    F["An activity fails for good<br/>(retries spent, or refused before it ran)"]
+    S{"Is settings.success set?"}
+    N{"Can what it names<br/>still complete?"}
+    WF["Workflow fails now<br/>• WorkflowFailed is published<br/>• nothing more is scheduled"]
+    RUN["Workflow is still running<br/>• a step conditioned on the failure runs<br/>• other dependents are skipped"]
+    END{"Has every activity ended?"}
+    DONE["Workflow ends completed<br/>(the failed activity stays failed)"]
+
+    F --> S
+    S -->|no| WF
+    S -->|yes| N
+    N -->|no| WF
+    N -->|yes| RUN
+    RUN --> END
+    END -->|"yes, and success holds"| DONE
+    END -->|no| RUN
+```
+
+**How it is carried out**
+
+- **The check** (`success_out_of_reach`, `core/src/orchestrator/dependency_evaluator.rs`) runs before each scheduling pass of `process_workflow_event`, so nothing is scheduled in the pass that finds success lost.
+  - Without `settings.success`: an activity is `failed`.
+  - With it: an activity `all_of` names, or every activity `any_of` names, is `failed` or `skipped`. A skip counts before it is applied: an activity the next skip pass would skip, and whatever that decides in turn, is as good as skipped.
+- **Success can be lost with nothing failed.** An activity the setting names can be on a branch that was not taken, and so skipped. The workflow fails then too, and its reason names the activities that did not complete; otherwise the reason is `One or more activities failed`, and the API reports the failed activity's error.
+- **Ending.** The orchestrator publishes `WorkflowFailed` and sets the status. The pass that processes that event withdraws the queue rows no worker has claimed, closes open signal waits, discards held signals, and marks as `skipped` every activity that had not started (not scheduled, waiting for a signal, or queued and now withdrawn). A workflow failed from outside its activities, by its timeout, ends the same way, as a cancelled one does.
+- **An activity a worker is already running is not interrupted.** It was scheduled while the workflow could still succeed. It finishes, its outputs and cost are recorded, and nothing follows it. A retry the queue had requeued is withdrawn (`retry_in_ended_workflow`).
+- **Deployment** refuses a definition that breaks rule 5 (`core/src/workflow/success.rs`), with a message that says which dependency and why. It decides from the definition alone, and only what it can be sure of: a condition that reads nothing but the prerequisite's status, and is false for `completed` and for `skipped`. A condition that also reads an input or a result is not decided, and at run time simply never applies.
+- **`settings.success` is validated at deployment:** every name is an activity of the workflow, a list that is given is not empty, and at least one of the two lists is given.
+
+**Examples**
+
+```yaml
+# A fallback: `best` may fail without failing the workflow
+name: answer_with_fallback
+settings:
+  success:
+    all_of: [deliver]
+activities:
+  - key: best
+    activity_name: llm_prompt
+    outputs: [result]
+  - key: fallback
+    activity_name: llm_prompt
+    outputs: [result]
+    depends_on:
+      - activity_key: best
+        conditions: ["{{best.status == 'failed'}}"]
+  - key: deliver
+    worker: w
+    activity_name: deliver
+    depends_on:
+      - activity_key: best
+        conditions: ["{{best.status == 'completed'}}"]
+      - activity_key: fallback
+        conditions: ["{{fallback.status == 'completed'}}"]
+```
+
+- `best` fails: `fallback` runs, `deliver` delivers its answer, and the workflow ends `completed` with `best` still `failed`.
+- `best` and `fallback` both fail: `deliver` can no longer complete, so the workflow fails when `fallback` does.
+- The same activities with no `settings.success` are refused at deployment: the workflow would fail when `best` does, and `fallback` could never run.
+
 ### Conditional Dependencies
 
 Dependencies can have conditions that determine whether they apply. Understanding the semantics is crucial for building correct workflows.
@@ -1818,6 +1913,8 @@ Dependencies can have conditions that determine whether they apply. Understandin
 
 A conditional dependency whose prerequisite failed or was skipped applies only if one of its conditions reads that prerequisite's `status` (`{{ step.status == 'failed' }}`); otherwise its conditions are not evaluated (#78). See [Conditional Branching](conditional-branching.md#routing-on-a-failure-or-a-skip).
 
+The `Failed` rows are reached only in a workflow with `settings.success` whose success is still in reach: otherwise the failure has failed the workflow, and no dependency is evaluated again (see [How a Workflow Ends](#how-a-workflow-ends)).
+
 #### Converging Exclusive Paths
 
 A common pattern is mutually exclusive branches that converge:
@@ -1884,7 +1981,7 @@ Templates use strict undefined: referring to a value that does not exist is an e
 
 - Its error starts with `TEMPLATE_ERROR:` and names the activity (or the condition) and the reason. It is not retried, because the template would fail the same way.
 - It fails through a terminal `ActivityFailed` event, like a worker failure. It was never queued, so no `ActivityScheduled` is recorded for it.
-- Normal failure handling follows. Dependents on a `status == 'failed'` branch run, other dependents are skipped (and their dependents, all the way down), and the workflow fails if nothing else can run.
+- What follows is what follows any failure (see [How a Workflow Ends](#how-a-workflow-ends)): the workflow fails with it, unless `settings.success` says it can still succeed, in which case a dependent whose condition picks the failure runs and the other dependents are skipped, all the way down.
 - The upstream activity whose completion triggered the scheduling is unaffected.
 - Conditions are evaluated only once every forward dependency of the activity is terminal, so a condition may read any of them, whatever order they complete in.
 - An LLM activity's retry resolves its parameters again for the budget check. If they no longer resolve, the queued retry is cancelled and the activity fails the same way. If a worker has already claimed the retry and its completion is processed before that failure, the activity completes with the retry's outputs instead.
@@ -1907,22 +2004,27 @@ The `{{activity.status}}` variable returns one of:
 
 #### Cascade Behavior
 
-When an activity is skipped or fails, downstream activities with unconditional dependencies are automatically skipped (cascade):
+When an activity is skipped, downstream activities with unconditional dependencies are automatically skipped (cascade):
 
 ```yaml
 - key: step1
+  depends_on:
+    - activity_key: check
+      conditions: ["{{ check.result.ok == true }}"]
 - key: step2
   depends_on: [step1]
 - key: step3
   depends_on: [step2]
 
-# If step1 fails:
-# - step1: failed
-# - step2: skipped (unconditional dep on failed activity)
+# If check completes with ok false:
+# - step1: skipped (its only dependency does not apply)
+# - step2: skipped (unconditional dep on skipped activity)
 # - step3: skipped (unconditional dep on skipped activity)
 ```
 
-This "fail-fast" behavior prevents workflows from hanging with activities stuck waiting for dependencies that can never be satisfied.
+This prevents workflows from hanging with activities stuck waiting for dependencies that can never be satisfied.
+
+A failed activity cascades the same way in a workflow that carries on after it (`settings.success`). In any other workflow the failure fails the workflow, and every activity that had not started is marked `skipped` as the workflow ends (see [How a Workflow Ends](#how-a-workflow-ends)).
 
 **A skip can also make an activity ready.** A branch on `{{ step.status == 'skipped' }}`, for example, becomes ready only once `step` is skipped:
 
@@ -3937,6 +4039,10 @@ activities:
   300 s). Without it the server's default applies
   (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
 - `budget`: Workflow-level cost limit (`limit`, `action`)
+- `success`: The activities whose completion makes the workflow a success:
+  `all_of` (every one of them), `any_of` (at least one), or both. Without
+  it, a workflow has succeeded when no activity failed, and the first
+  failure fails it. See [How a Workflow Ends](#how-a-workflow-ends)
 
 **Unknown keys are refused.** A definition has the keys `name`, `activities`
 and `settings`. An activity has `key`, `worker`, `activity_name`,

@@ -167,6 +167,8 @@ impl WorkflowDefinition {
             errors.merge(e);
         }
 
+        errors.merge(self.validate_success(&activity_keys));
+
         // Detect loops (back-edges) and mark activities/dependencies
         // This happens after basic validation passes
         if errors.is_empty() {
@@ -176,11 +178,59 @@ impl WorkflowDefinition {
             }
         }
 
+        // A dependency that can apply only after a failure that fails the
+        // workflow can never apply (#83). Read from the definition as the
+        // orchestrator sees it: every dependency in a `depends_on`
+        if errors.is_empty() {
+            let mut normalized = self.clone();
+            normalized.normalize();
+            errors.merge(super::success::failure_conditions_that_cannot_apply(
+                &normalized,
+            ));
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
             Err(ValidationError::MultipleErrors(errors))
         }
+    }
+
+    /// Validate `settings.success` (#83): it names at least one activity, a
+    /// list that is given is not empty, and every name is an activity's key.
+    fn validate_success(&self, activity_keys: &HashSet<&String>) -> ValidationErrors {
+        let mut errors = ValidationErrors::new();
+        let Some(success) = self.settings.as_ref().and_then(|s| s.success.as_ref()) else {
+            return errors;
+        };
+
+        if success.all_of.is_none() && success.any_of.is_none() {
+            errors.add(
+                "settings.success",
+                "`success` names the activities whose completion makes the workflow a success: \
+                 give `all_of`, `any_of` or both",
+            );
+        }
+        for (list, names) in [("all_of", &success.all_of), ("any_of", &success.any_of)] {
+            let Some(names) = names else { continue };
+            let field = format!("settings.success.{list}");
+            if names.is_empty() {
+                errors.add(
+                    &field,
+                    &format!("`{list}` must name at least one activity; leave it out otherwise"),
+                );
+            }
+            for name in names {
+                if !activity_keys.contains(name) {
+                    errors.add(
+                        &field,
+                        &format!("`{name}` is not an activity of this workflow"),
+                    );
+                }
+            }
+        }
+
+        errors
     }
 
     /// Validate individual activity
@@ -844,6 +894,49 @@ pub struct WorkflowSettings {
     /// Workflow-level budget limit
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSettings>,
+
+    /// What success means for the workflow. Without it, the workflow has
+    /// succeeded when no activity failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<SuccessSettings>,
+}
+
+/// The activities whose completion makes a workflow a success (#83).
+///
+/// A workflow fails at the moment its success can no longer be reached, and
+/// from then on nothing is scheduled:
+///
+/// - **Without this setting,** success is that no activity failed, so the
+///   first activity to fail for good fails the workflow.
+/// - **With it,** the failure of an activity the setting does not need is not
+///   the workflow's failure. The workflow carries on, and a step conditioned
+///   on that failure (`{{ step.status == 'failed' }}`) is a way for it still
+///   to succeed. The workflow fails when an activity `all_of` names, or every
+///   activity `any_of` names, has failed or been skipped.
+///
+/// The workflow ends `completed` when every activity has ended and the
+/// setting holds: an activity it does not name may have failed.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SuccessSettings {
+    /// Every one of these activities must complete
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_of: Option<Vec<String>>,
+
+    /// At least one of these activities must complete
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub any_of: Option<Vec<String>>,
+}
+
+impl SuccessSettings {
+    /// The activities `all_of` names
+    pub fn all_of(&self) -> &[String] {
+        self.all_of.as_deref().unwrap_or_default()
+    }
+
+    /// The activities `any_of` names
+    pub fn any_of(&self) -> &[String] {
+        self.any_of.as_deref().unwrap_or_default()
+    }
 }
 
 /// Keys of a dependency written as a map. `ActivityRelationship` reads them
@@ -948,6 +1041,14 @@ fn unknown_keys(source: &serde_json::Value) -> ValidationErrors {
         "`budget`",
         settings.and_then(|s| s.get("budget")),
         field_names::<BudgetSettings>(),
+        &no_hint,
+    );
+    refuse_unknown_keys(
+        &mut errors,
+        "settings.success",
+        "`success`",
+        settings.and_then(|s| s.get("success")),
+        field_names::<SuccessSettings>(),
         &no_hint,
     );
 

@@ -25,17 +25,20 @@ use uuid::Uuid;
 async fn insert_workflow_definition(pool: &PgPool, definition: &WorkflowDefinition) -> Uuid {
     let activities_json =
         serde_json::to_value(&definition.activities).expect("Failed to serialize activities");
-    let row = sqlx::query!(
-        r#"INSERT INTO workflow_definitions (name, activities)
-           VALUES ($1, $2)
-           RETURNING id"#,
-        definition.name,
-        activities_json
+    let settings_json = definition
+        .settings
+        .as_ref()
+        .map(|settings| serde_json::to_value(settings).expect("Failed to serialize settings"));
+    sqlx::query_scalar(
+        "INSERT INTO workflow_definitions (name, activities, settings) \
+         VALUES ($1, $2, $3) RETURNING id",
     )
+    .bind(&definition.name)
+    .bind(activities_json)
+    .bind(settings_json)
     .fetch_one(pool)
     .await
-    .expect("Failed to insert workflow definition");
-    row.id
+    .expect("Failed to insert workflow definition")
 }
 
 /// Runs a workflow through the real orchestrator, completing whatever is
@@ -242,7 +245,8 @@ activities:
 }
 
 /// The failure is an ordinary activity failure, so a `status == 'failed'`
-/// branch can handle it
+/// branch can handle it, in a workflow whose success does not need the
+/// activity that failed (#83)
 #[sqlx::test(migrations = "../migrations")]
 async fn test_failed_branch_runs_after_a_template_error(pool: PgPool) {
     let pool = common::unshared_pool(&pool).await;
@@ -250,6 +254,9 @@ async fn test_failed_branch_runs_after_a_template_error(pool: PgPool) {
         &pool,
         r#"
 name: template_failure_branch
+settings:
+  success:
+    any_of: [on_success, on_failure]
 activities:
   - key: first
     worker: test
@@ -290,6 +297,7 @@ activities:
         WorkflowActivityStatus::Skipped
     );
     assert_eq!(status(&state, "missing"), WorkflowActivityStatus::Skipped);
+    assert_eq!(state.status, WorkflowStatus::Completed);
 }
 
 /// A bad `delay` template fails the activity the same way

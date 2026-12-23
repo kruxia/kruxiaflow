@@ -147,11 +147,37 @@ Actions applies to `if:`.
       conditions: ["{{ INPUT.publish }}"]
 
 # runs after render failed: the condition reads render.status
-- key: report_failure
+- key: render_plain
   depends_on:
     - activity_key: render
       conditions: ["{{ render.status == 'failed' }}"]
 ```
+
+**A step that runs after a failure is a way for the workflow still to
+succeed.** A workflow fails at the moment its success can no longer be
+reached, and nothing is scheduled after that. So `render_plain` above runs
+only in a workflow that says what its success is, and whose success does
+not need `render`:
+
+```yaml
+settings:
+  success:
+    any_of: [render, render_plain]
+```
+
+- **Without `settings.success`,** the first activity to fail fails the
+  workflow, so a condition that holds only when its prerequisite failed
+  could never apply. A definition that has one is refused at deployment.
+- **With it,** such a condition is refused only when the failure always
+  loses the workflow's success: its prerequisite is named in `all_of`, say.
+- **It is not a failure handler.** Nothing runs because a workflow failed.
+  A step that records or announces a failure runs only if the definition
+  names it as (part of) its success; otherwise the caller reads the
+  workflow's status.
+- Routing on a skip (`{{ step.status == 'skipped' }}`) is not affected: a
+  skip is not a failure.
+
+See [How a Workflow Ends](architecture.md#how-a-workflow-ends) for the rules.
 
 - **Only the edge's own prerequisite counts.** A condition on the edge
   from `render` that reads `other.status` does not opt out: `render` must
@@ -204,6 +230,8 @@ prerequisite; this rule doesn't change them.
 | A condition that reads only `INPUT` on an edge whose prerequisite failed | Runs when the input says so             | Skipped: the edge requires its prerequisite to have completed, unless a condition reads the prerequisite's `status`                                                                                    |
 | `{{ other.result.x }}` in a condition on the edge from `step`            | Not applicable when `other` was skipped | Fails the activity with `TEMPLATE_ERROR`: `other` isn't the edge's prerequisite, and a skipped step has no `result`. Check `other.status == 'completed' and` first                                     |
 | A failure branch written as `{{ step['status'] == 'failed' }}`           | Runs after `step` failed                | Never runs after a failure: the subscript isn't seen as reading the status. Write `step.status`                                                                                                        |
+| `{{ step.status == 'failed' }}` with no `settings.success`               | Runs after `step` failed                | Refused at deployment: the workflow fails when `step` does, and nothing more is scheduled. Name what success is in `settings.success`                                                                  |
+| A step on a failure branch that reports the failure                      | Runs when the workflow fails            | Runs only while the workflow can still succeed. Nothing runs because a workflow failed: read its status from outside                                                                                   |
 
 ## See also
 

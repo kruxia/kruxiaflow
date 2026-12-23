@@ -89,6 +89,17 @@ sequenceDiagram
   - After parsing, `dependency_of` relationships are converted to `depends_on` on the target activities
   - All orchestration logic uses the normalized `depends_on` representation
 
+### How a Workflow Ends (decided)
+
+These rules are settled (2026-12-23; `docs/architecture.md`, "How a Workflow Ends", is the full statement). Do not design, implement, recommend or merge anything that contradicts them. A proposal that needs an exception is to be refused on that ground; changing a rule is a decision for the maintainer, made in `docs/architecture.md` first.
+
+- **A workflow fails at the moment its success can no longer be reached**, and from then on nothing is scheduled
+- **A failed workflow is done.** Nothing runs because a workflow failed: no failure handler, no cleanup or `finally` step, no step after the end. What follows a failure is the caller's job
+- **Success is the definition's to say**: without `settings.success`, no activity failed (so the first activity to fail for good fails the workflow); with it, the activities it names (`all_of`, `any_of`) completed
+- **A step conditioned on a failure (`{{ step.status == 'failed' }}`) is a way to still succeed**, never a reaction to the workflow's failure. A definition where such a dependency can never apply is refused at deployment
+- **A workflow ends `completed` only when every activity has ended**, and the first terminal status stands
+- An activity a worker is already running when the workflow ends finishes and is recorded; that is not new work
+
 ### Service Interface Pattern
 
 All external infrastructure dependencies are wrapped in service interfaces:

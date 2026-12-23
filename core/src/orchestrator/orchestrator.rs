@@ -1,8 +1,9 @@
 use super::{
     ConsumerPacing, OrchestratorConfig, Result,
     dependency_evaluator::{
-        find_ready_or_unresolvable_activities, find_skipped_or_unresolvable_activities,
-        is_workflow_complete, is_workflow_failed, status_to_string,
+        ACTIVITIES_FAILED, find_ready_or_unresolvable_activities,
+        find_skipped_or_unresolvable_activities, is_success_met, is_workflow_complete,
+        status_to_string, success_out_of_reach,
     },
     window::InFlightWindow,
     workflow_state::{
@@ -1854,15 +1855,21 @@ pub async fn process_workflow_event(
                 }
             };
 
-            // A cancelled workflow shows what became of each activity: one
-            // that had not started (not scheduled, waiting for a signal, or
-            // queued and now withdrawn) is skipped. One a worker is running
-            // stays pending, so that its completion or failure is recorded
-            // when it reports. Only when this event is what cancelled the
-            // workflow, not a request that arrived after it had ended.
-            if event.event_type == WorkflowEventType::WorkflowCancelled
-                && state.status == WorkflowStatus::Cancelled
-            {
+            // A workflow that ended early shows what became of each
+            // activity: one that had not started (not scheduled, waiting for
+            // a signal, or queued and now withdrawn) is skipped. One a worker
+            // is running stays pending, so that its completion or failure is
+            // recorded when it reports. Only when this event is what ended
+            // the workflow, not a request that arrived after it had ended.
+            //
+            // A workflow fails early when its success goes out of reach (#83)
+            // and when it passes its timeout; one that failed with every
+            // activity ended has nothing left to mark.
+            let ended_by_this_event = match event.event_type {
+                WorkflowEventType::WorkflowCancelled => state.status == WorkflowStatus::Cancelled,
+                _ => state.status == WorkflowStatus::Failed,
+            };
+            if ended_by_this_event {
                 let running: std::collections::HashSet<String> = sqlx::query_scalar!(
                     r#"
                     SELECT activity_key
@@ -1938,6 +1945,36 @@ pub async fn process_workflow_event(
     // activity (#25). Each extra pass follows at least one new skip, so the
     // loop ends.
     loop {
+        // 3.9. A workflow fails at the moment its success can no longer be
+        // reached, and nothing more is scheduled (#83): without
+        // `settings.success` when an activity has failed, with it when an
+        // activity it needs has failed or been skipped. Checked before each
+        // scheduling pass, so nothing is scheduled in the pass that finds it.
+        //
+        // The pass that processes the `WorkflowFailed` published here
+        // withdraws the queue rows no worker has claimed, closes signal waits
+        // and marks what had not started as skipped. An activity a worker is
+        // running is left to finish, and what it reports is recorded.
+        if let Some(reason) = success_out_of_reach(&definition, &state)? {
+            event_source
+                .publish(NewWorkflowEvent {
+                    workflow_id: event.workflow_id,
+                    event_type: WorkflowEventType::WorkflowFailed,
+                    activity_key: None,
+                    payload: json!({ "reason": reason }),
+                    iteration: None,
+                })
+                .await?;
+            state.status = WorkflowStatus::Failed;
+            tracing::info!(
+                workflow_id = %event.workflow_id,
+                workflow_name = %state.definition_name,
+                reason = %reason,
+                "Workflow failed: its success can no longer be reached"
+            );
+            break;
+        }
+
         // 4. Find ready activities (using updated state)
         let eval_start = std::time::Instant::now();
         let eval_span = profile_span!(
@@ -2581,14 +2618,17 @@ pub async fn process_workflow_event(
             event.workflow_id
         );
 
-        let completion_event = if is_workflow_failed(&state) {
+        // Every activity has ended. Success was still in reach in the last
+        // pass (3.9), so it holds unless that pass's own skips lost it
+        let succeeded = is_success_met(&definition, &state);
+        let completion_event = if !succeeded {
+            let reason = success_out_of_reach(&definition, &state)?
+                .unwrap_or_else(|| ACTIVITIES_FAILED.to_string());
             NewWorkflowEvent {
                 workflow_id: event.workflow_id,
                 event_type: WorkflowEventType::WorkflowFailed,
                 activity_key: None,
-                payload: json!({
-                    "reason": "One or more activities failed",
-                }),
+                payload: json!({ "reason": reason }),
                 iteration: None,
             }
         } else {
@@ -2604,10 +2644,10 @@ pub async fn process_workflow_event(
         event_source.publish(completion_event).await?;
 
         // Update workflow status in memory (will be persisted by save_materialized_state)
-        let new_status = if is_workflow_failed(&state) {
-            WorkflowStatus::Failed
-        } else {
+        let new_status = if succeeded {
             WorkflowStatus::Completed
+        } else {
+            WorkflowStatus::Failed
         };
 
         state.status = new_status;
