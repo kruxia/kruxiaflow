@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A workflow's files can be deleted**
+  ([#64](https://github.com/kruxia/kruxiaflow/issues/64)). Until now no
+  request removed a file, and nothing in the engine did either, so every
+  file a workflow wrote stayed in storage for good.
+  - `DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}`
+    removes one file: 204, or 404 if there is none.
+  - `DELETE /api/v1/workflows/{workflow_id}/files` removes every file of
+    the workflow and answers `{"workflow_id": ..., "deleted": n}`. The
+    workflow, its events and its outputs are kept.
+  - Kruxia Flow still removes no file itself. `docs/architecture.md`
+    described a retention period, a background job and
+    `KRUXIAFLOW_ARTIFACT_RETENTION_DAYS`; none of them existed, and the
+    document now says so. Retention is in `docs/post-mvp.md`.
+
+### Changed
+
+- **The s3 storage provider deletes a file's object before its row.** It
+  removed the row first, so an object the store refused to delete was left
+  with nothing naming it, and no request could remove it. A refused delete
+  now leaves the file listed, and the request can be sent again.
+
 ### Fixed
 
 - **Given only the private signing key, the server accepts the tokens it

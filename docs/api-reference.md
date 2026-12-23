@@ -835,6 +835,45 @@ Upload a file associated with an activity.
 }
 ```
 
+### Delete Activity File
+
+```http
+DELETE /api/v1/workflows/:workflow_id/activities/:activity_key/files/:filename
+Authorization: Bearer <token>
+```
+
+Remove a file and its content from storage. Kruxia Flow never removes a workflow's files itself: they are kept until they are deleted with this request or the next one.
+
+**Response**: `204 No Content`
+
+**Error Responses**:
+- `404 Not Found` - There is no such file (also the answer when a delete that succeeded is sent again)
+- `500 Internal Server Error` - The file could not be deleted. It is still there, and the request can be sent again
+
+An output that names the file still names it; a download of it then answers 404.
+
+### Delete Workflow Files
+
+```http
+DELETE /api/v1/workflows/:workflow_id/files
+Authorization: Bearer <token>
+```
+
+Remove every file the workflow's activities wrote. The workflow, its events and its outputs are kept.
+
+**Response** (200 OK):
+```json
+{
+  "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+  "deleted": 3
+}
+```
+
+`deleted` is 0 when the workflow has no files, and when no workflow has the id.
+
+**Error Responses**:
+- `500 Internal Server Error` - The files could not be deleted. They are still there, and the request can be sent again
+
 ---
 
 ## Cost Tracking
@@ -1590,6 +1629,8 @@ All endpoints return structured error responses:
 | GET    | /api/v1/workflows/:id/activities/:key/output          | Get activity output        |
 | GET    | /api/v1/workflows/:id/activities/:key/files/:filename | Download activity file     |
 | POST   | /api/v1/workflows/:id/activities/:key/files/:filename | Upload activity file       |
+| DELETE | /api/v1/workflows/:id/activities/:key/files/:filename | Delete activity file       |
+| DELETE | /api/v1/workflows/:workflow_id/files                  | Delete workflow files      |
 | GET    | /api/v1/workflows/:workflow_id/cost                   | Get workflow cost          |
 | GET    | /api/v1/workflows/:workflow_id/cost/history           | Get workflow cost history  |
 | GET    | /api/v1/cost/analytics                                | Get cost analytics         |
