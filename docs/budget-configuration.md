@@ -176,9 +176,12 @@ runs, it compares the cost recorded so far with the limits:
 If either limit is reached:
 
 - `abort`: the activity is not queued. It fails with
-  `Budget exceeded before execution: ...`, and its dependents are skipped
-  unless a condition picks the failure
-  (`"{{step.status == 'failed'}}"`). A retry that was already requeued is
+  `Budget exceeded before execution: ...`, and the workflow fails with it:
+  nothing more is scheduled. A workflow that names its success
+  (`settings.success`) and can still reach it carries on instead: a
+  dependent whose condition picks the failure
+  (`"{{step.status == 'failed'}}"`) runs, if it is exempt from the budget,
+  and the other dependents are skipped. A retry that was already requeued is
   withdrawn. The workflow's events record the refusal as an `ActivityFailed`
   with `error_code: BUDGET_EXCEEDED`, and no `ActivityScheduled`.
 - `continue`: the activity runs.

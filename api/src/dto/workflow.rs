@@ -62,6 +62,49 @@ pub struct WorkflowSettings {
     /// Workflow-level budget limit
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetSettings>,
+
+    /// The activities whose completion makes the workflow a success. Without
+    /// it, the workflow has succeeded when no activity failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<SuccessSettings>,
+}
+
+/// The activities whose completion makes a workflow a success.
+///
+/// A workflow fails at the moment its success can no longer be reached, and
+/// from then on nothing is scheduled. Without this setting that is the first
+/// activity to fail for good. With it, the failure of an activity it does
+/// not need is not the workflow's failure, and the workflow ends `completed`
+/// when every activity has ended and the setting holds.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SuccessSettings {
+    /// Every one of these activities must complete
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!(["deliver"]))]
+    pub all_of: Option<Vec<String>>,
+
+    /// At least one of these activities must complete
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!(["publish_web", "publish_email"]))]
+    pub any_of: Option<Vec<String>>,
+}
+
+impl From<kruxiaflow_core::workflow::SuccessSettings> for SuccessSettings {
+    fn from(success: kruxiaflow_core::workflow::SuccessSettings) -> Self {
+        Self {
+            all_of: success.all_of,
+            any_of: success.any_of,
+        }
+    }
+}
+
+impl From<SuccessSettings> for kruxiaflow_core::workflow::SuccessSettings {
+    fn from(success: SuccessSettings) -> Self {
+        Self {
+            all_of: success.all_of,
+            any_of: success.any_of,
+        }
+    }
 }
 
 impl From<kruxiaflow_core::workflow::WorkflowSettings> for WorkflowSettings {
@@ -70,6 +113,7 @@ impl From<kruxiaflow_core::workflow::WorkflowSettings> for WorkflowSettings {
             timeout: settings.timeout,
             max_retries: settings.max_retries,
             budget: settings.budget.map(Into::into),
+            success: settings.success.map(Into::into),
         }
     }
 }
@@ -80,6 +124,7 @@ impl From<WorkflowSettings> for kruxiaflow_core::workflow::WorkflowSettings {
             timeout: settings.timeout,
             max_retries: settings.max_retries,
             budget: settings.budget.map(Into::into),
+            success: settings.success.map(Into::into),
         }
     }
 }

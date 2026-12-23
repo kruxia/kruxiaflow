@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A workflow can say what its success is: `settings.success`**
+  ([#83](https://github.com/kruxia/kruxiaflow/issues/83)). It names the
+  activities whose completion makes the workflow a success, as `all_of`
+  (every one of them), `any_of` (at least one), or both:
+
+  ```yaml
+  settings:
+    success:
+      all_of: [deliver]
+  ```
+
+  - With it, the failure of an activity the setting does not need is not
+    the workflow's failure. The workflow carries on, a step whose condition
+    picks the failure (`{{ step.status == 'failed' }}`) runs, and the
+    workflow ends `completed` if what the setting names completed. The
+    failed activity stays `failed`, with its error, its events and its cost.
+  - Until now a workflow in which any activity failed ended `failed`, also
+    when it had routed round the failure and done what it was written to do.
+  - A name that is not an activity of the workflow, an empty list, and a
+    `success` with neither list are refused at deployment.
+
 - **A workflow's files can be deleted**
   ([#64](https://github.com/kruxia/kruxiaflow/issues/64)). Until now no
   request removed a file, and nothing in the engine did either, so every
@@ -24,6 +45,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     document now says so. Retention is in `docs/post-mvp.md`.
 
 ### Changed
+
+- **A workflow fails at the moment its success can no longer be reached,
+  and from then on nothing is scheduled**
+  ([#83](https://github.com/kruxia/kruxiaflow/issues/83)). A failed workflow
+  is done. Until now a failed activity did not stop its workflow: the
+  activities that did not depend on it kept being scheduled, and the
+  workflow was marked `failed` only once every activity had ended.
+  - **Without `settings.success`,** the first activity to fail for good
+    (its retries spent, or refused before it ran) fails the workflow.
+  - **With it,** the workflow fails when an activity `all_of` names, or
+    every activity `any_of` names, has failed or been skipped. That can
+    happen with nothing failed, when a named activity is on a branch that
+    was not taken; the workflow's error then names the activities that did
+    not complete.
+  - **As the workflow ends,** queue rows no worker has claimed are
+    withdrawn, signal waits are closed, and every activity that had not
+    started is marked `skipped`. A workflow that passes its timeout now
+    marks them too; they used to stay `not_scheduled`.
+  - **An activity a worker is already running** finishes, and what it
+    reports is recorded. Nothing follows it.
+  - **A definition with a dependency that can never apply is refused at
+    deployment:** one whose condition holds only when its prerequisite
+    failed, where that failure always fails the workflow. Without
+    `settings.success` that is every `{{ step.status == 'failed' }}`
+    dependency; with it, one whose prerequisite the setting needs. The
+    check decides only what it can from the definition: a condition that
+    reads nothing but the prerequisite's status.
+  - The rules are stated in `docs/architecture.md`, "How a Workflow Ends",
+    and are not to be changed by a fix or a feature.
+
+- **A conditional dependency requires its prerequisite to have completed,
+  unless a condition reads the prerequisite's status
+  ([#78](https://github.com/kruxia/kruxiaflow/issues/78)).** A step on a
+  conditional dependency no longer runs after its prerequisite failed or was
+  skipped just because its conditions are true: a condition that reads only
+  `INPUT`, such as `{{ INPUT.publish }}`, used to let `publish` run on a
+  failed `render`'s missing result. Every conditional dependency now carries
+  an implicit `<prerequisite>.status == 'completed'`, unless one of its own
+  conditions reads that prerequisite's `status`. It is the rule GitHub
+  Actions applies to `if:`.
+  - **Change of behaviour:** a conditional dependency whose conditions don't
+    read its prerequisite's status, when that prerequisite failed or was
+    skipped. Its step used to run if the conditions were true, or fail with
+    `TEMPLATE_ERROR` if they read a result that wasn't there. It is now
+    not applicable, so the step is skipped unless another of its
+    dependencies applies. A workflow that meant to run after a failure this
+    way needs `{{ step.status == 'failed' }}` (or `!= 'completed'`) in the
+    condition, and `settings.success` (#83, above).
+  - **Unchanged:** conditions that read the status, such as
+    `{{ step.status == 'failed' }}` and the loops guide's
+    `{{ d_done.status == 'skipped' }}`; unconditional dependencies and loop
+    back-edges, which already required `completed`; and the guard written
+    out by hand, `{{ step.status == 'completed' and ... }}`.
+  - "Reads the status" is decided from the condition's text, so it is fixed
+    with the definition and needs no redeploy: a reference to
+    `step.status` in an expression, through a filter or inside `{% if %}`.
+    One reached by subscript (`step['status']`) or through a variable the
+    template sets is not seen, and the prerequisite must then have
+    completed. The check is made only for a prerequisite that failed or was
+    skipped.
+  - See `docs/conditional-branching.md`, "Routing on a failure or a skip".
 
 - **The s3 storage provider deletes a file's object before its row.** It
   removed the row first, so an object the store refused to delete was left
@@ -54,14 +136,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal wait could not be opened.
   - These activities now fail through a terminal `ActivityFailed` event, as
     a worker's failure and a template error do, so everything that follows
-    a failure follows these: a step on the failure branch runs, the other
-    dependents are skipped, and the workflow ends.
+    a failure follows these: the workflow fails, or, where
+    `settings.success` lets it carry on (#83, above), a step whose condition
+    picks the failure runs and the other dependents are skipped. Either
+    way the workflow ends.
   - The event's `error_code` is `BUDGET_EXCEEDED` for a budget refusal and
     `SIGNAL_SUBSCRIPTION_FAILED` for a wait that could not be opened. The
     activity's error message is unchanged. Before, these failures had no
     event at all, and the activity no `completed_at`.
 
+### Documentation
+
+- **When a condition is evaluated, and what it needs to run after a failure
+  (#77).** The model in `docs/conditional-branching.md` said a conditional
+  edge is applicable when its prerequisite completed and its conditions
+  hold, without saying how to route on a failure. The guide now states the
+  rule decided in #78: an activity waits for every prerequisite to be
+  terminal; a conditional edge also requires its prerequisite to have
+  completed, unless one of its conditions reads that prerequisite's
+  `status`. A new section, "Routing on a failure or a skip", covers routing
+  on `failed` and `skipped`, the status guard still needed for another
+  step's result and for `{% if %}` in parameters, and new rows in the
+  pitfalls table.
+
 ### Upgrading
+
+- **A workflow now fails when its first activity fails for good,** unless
+  its definition says otherwise
+  ([#83](https://github.com/kruxia/kruxiaflow/issues/83)).
+  - **A definition that routes round a failure**
+    (`{{ step.status == 'failed' }}`) is refused when it is deployed again.
+    Name what its success is: `settings: {success: {all_of: [...]}}`. A
+    version already deployed still runs, but its workflows fail at the first
+    failure and the step on the failure branch does not run.
+  - **A definition with independent branches** used to finish the other
+    branches after one had failed, and then end `failed`. They are no
+    longer scheduled. If they should run whatever happens to the first,
+    name what must complete in `settings.success`.
+  - **A step that ran after a failure to record or announce it** no longer
+    runs, unless the definition names it as its success. Read the
+    workflow's status instead, or list the failed ones
+    (`GET /api/v1/workflows?status=failed`).
+  - **Activities of a failed or timed-out workflow that never started** are
+    now `skipped`, not `not_scheduled`.
 
 - **A server whose public key is not its private key's no longer starts.**
   Until now it started and refused every token it issued. Give the private

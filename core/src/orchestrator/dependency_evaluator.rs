@@ -1,5 +1,5 @@
 use super::{OrchestratorError, Result, WorkflowActivityStatus, WorkflowState};
-use crate::workflow::template::{TemplateContext, resolve_template_value};
+use crate::workflow::template::{TemplateContext, resolve_template_value, template_reads};
 use crate::workflow::{ActivityDefinition, ActivityRelationship, WorkflowDefinition};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -377,6 +377,11 @@ fn is_upstream_of_round_unsettled(
 ///
 /// #### Forward Dependencies (`is_back_edge = false`):
 /// Standard sequential dependencies (all terminal, see 4b):
+/// - **Implicit `completed`** (if conditions specified, #78): a dependency
+///   whose prerequisite failed or was skipped is not applicable, and its
+///   conditions are not evaluated, unless one of them reads the
+///   prerequisite's status (`{{ prereq.status == 'failed' }}`, see
+///   [`conditions_read_status`])
 /// - **Condition Evaluation** (if conditions specified):
 ///   - Build template context with all activity outputs
 ///   - Evaluate each condition expression via MiniJinja
@@ -420,6 +425,8 @@ fn is_upstream_of_round_unsettled(
 /// - Empty condition list → Dependency always applicable
 /// - Non-empty conditions → **ALL** must evaluate to `true` (AND)
 /// - Failed conditions → Dependency not applicable (doesn't block activity)
+/// - Prerequisite failed or skipped → Dependency not applicable, unless a
+///   condition reads the prerequisite's status (#78)
 ///
 /// **Example**:
 /// ```yaml
@@ -576,6 +583,21 @@ fn is_activity_ready(
 
             // Check conditions (if any)
             if let Some(condition_list) = &dep_rel.conditions {
+                // A conditional dependency also requires its prerequisite to
+                // have completed, unless a condition reads the prerequisite's
+                // status: that one routes on the outcome itself (#78)
+                if dependency_state.status != WorkflowActivityStatus::Completed
+                    && !conditions_read_status(condition_list, &dep_rel.activity_key)
+                {
+                    tracing::trace!(
+                        "Activity {} dependency {} not applicable: it is {:?} and no condition reads its status",
+                        activity.key,
+                        dep_rel.activity_key,
+                        dependency_state.status
+                    );
+                    continue;
+                }
+
                 // Build template context for condition evaluation;
                 // {{ACTIVITY.*}} is the activity these conditions gate
                 let mut context = build_condition_context(state);
@@ -757,6 +779,23 @@ fn evaluate_loop_condition(
     Ok(dep_state.status == WorkflowActivityStatus::Completed)
 }
 
+/// Whether a conditional dependency routes on its prerequisite's outcome: one
+/// of its conditions reads `<prerequisite>.status` (#78). Only the
+/// prerequisite's own status counts; a condition that reads another step's
+/// status does not.
+///
+/// Decided from the condition text alone, so it is fixed with the definition.
+/// A status the template reaches another way (by subscript, or through a
+/// variable it sets) counts as not read, the safe side: the prerequisite must
+/// then have completed. Only called for a prerequisite that failed or was
+/// skipped.
+fn conditions_read_status(conditions: &[String], prerequisite: &str) -> bool {
+    let path = format!("{prerequisite}.status");
+    conditions
+        .iter()
+        .any(|condition| template_reads(condition, &path))
+}
+
 /// Get list of dependencies (activities this activity depends on)
 /// After normalization, only depends_on is populated, so this is a simple extraction
 /// Returns references to ActivityRelationship objects that contain is_back_edge metadata
@@ -904,6 +943,109 @@ pub fn is_workflow_failed(state: &WorkflowState) -> bool {
         .activities
         .values()
         .any(|activity| matches!(activity.status, WorkflowActivityStatus::Failed))
+}
+
+/// The reason a workflow gives when it fails because an activity did
+pub const ACTIVITIES_FAILED: &str = "One or more activities failed";
+
+/// Whether the workflow's success holds as its activities stand (#83): with
+/// `settings.success`, every activity `all_of` names has completed and, if
+/// `any_of` names any, one of them has; without it, no activity has failed.
+/// What a workflow's status is once every activity has ended.
+pub fn is_success_met(definition: &WorkflowDefinition, state: &WorkflowState) -> bool {
+    let Some(success) = success_settings(definition) else {
+        return !is_workflow_failed(state);
+    };
+    let completed = |key: &String| is_completed(state, key);
+    success.all_of().iter().all(completed)
+        && (success.any_of().is_empty() || success.any_of().iter().any(completed))
+}
+
+/// Why the workflow's success can no longer be reached, or `None` while it
+/// still can (#83). A workflow fails at that moment, and nothing more is
+/// scheduled.
+///
+/// - **Without `settings.success`:** an activity has failed.
+/// - **With it:** an activity `all_of` names, or every activity `any_of`
+///   names, has failed or been skipped. Skipping is counted before it is
+///   applied: an activity that the next skip pass would skip (and what that
+///   in turn decides) is as good as skipped, so that nothing is scheduled in
+///   the pass that would find success lost.
+///
+/// The reason is [`ACTIVITIES_FAILED`] when an activity failed, as it was
+/// when a workflow failed only once every activity had ended. Success can
+/// also be lost with nothing failed, when a named activity is on a branch
+/// that was not taken; the reason then names the activities that did not
+/// complete.
+pub fn success_out_of_reach(
+    definition: &WorkflowDefinition,
+    state: &WorkflowState,
+) -> Result<Option<String>> {
+    let Some(success) = success_settings(definition) else {
+        return Ok(is_workflow_failed(state).then(|| ACTIVITIES_FAILED.to_string()));
+    };
+
+    let state = after_skips(definition, state)?;
+    let out = |key: &&String| {
+        state.activities.get(*key).is_some_and(|activity| {
+            matches!(
+                activity.status,
+                WorkflowActivityStatus::Failed | WorkflowActivityStatus::Skipped
+            )
+        })
+    };
+    let all_of: Vec<&String> = success.all_of().iter().filter(out).collect();
+    let any_of: Vec<&String> = success.any_of().iter().collect();
+    let lost = if !all_of.is_empty() {
+        all_of
+    } else if !any_of.is_empty() && any_of.iter().all(out) {
+        any_of
+    } else {
+        return Ok(None);
+    };
+
+    if is_workflow_failed(&state) {
+        return Ok(Some(ACTIVITIES_FAILED.to_string()));
+    }
+    let names = lost
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(Some(format!(
+        "The success condition was not met: {names} did not complete"
+    )))
+}
+
+fn success_settings(definition: &WorkflowDefinition) -> Option<&crate::workflow::SuccessSettings> {
+    definition.settings.as_ref()?.success.as_ref()
+}
+
+/// The state as the skip passes would leave it: every activity that can
+/// never be scheduled marked `Skipped`, and whatever that decides in turn.
+/// The state itself when there is nothing to skip.
+fn after_skips<'s>(
+    definition: &WorkflowDefinition,
+    state: &'s WorkflowState,
+) -> Result<std::borrow::Cow<'s, WorkflowState>> {
+    let keys = |skipped: Vec<&ActivityDefinition>| -> Vec<String> {
+        skipped.into_iter().map(|a| a.key.clone()).collect()
+    };
+
+    let mut skipped = keys(find_skipped_or_unresolvable_activities(definition, state)?.0);
+    if skipped.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(state));
+    }
+    let mut settled = state.clone();
+    while !skipped.is_empty() {
+        for key in &skipped {
+            if let Some(activity) = settled.activities.get_mut(key) {
+                activity.status = WorkflowActivityStatus::Skipped;
+            }
+        }
+        skipped = keys(find_skipped_or_unresolvable_activities(definition, &settled)?.0);
+    }
+    Ok(std::borrow::Cow::Owned(settled))
 }
 
 /// Find activities that should be marked as Skipped
@@ -2533,5 +2675,340 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    // ============================================================================
+    // A conditional dependency requires its prerequisite to have completed,
+    // unless a condition reads the prerequisite's status (#78)
+    // ============================================================================
+
+    fn conditional(key: &str, condition: &str) -> ActivityRelationship {
+        ActivityRelationship {
+            activity_key: key.to_string(),
+            conditions: Some(vec![condition.to_string()]),
+            is_back_edge: false,
+        }
+    }
+
+    /// `render`, then `publish` on `render` with the given conditional
+    /// dependencies; `render` in `render_status`
+    fn publish_after_render(
+        depends_on: Vec<ActivityRelationship>,
+        render_status: WorkflowActivityStatus,
+    ) -> (WorkflowDefinition, WorkflowState) {
+        let definition = WorkflowDefinition {
+            name: "test".to_string(),
+            settings: None,
+            activities: vec![
+                make_activity_def("render", None),
+                make_activity_def("other", None),
+                make_activity_def("publish", Some(depends_on)),
+            ],
+        };
+        let mut state = make_workflow_state(vec![
+            make_activity_state("render", render_status),
+            make_activity_state("other", WorkflowActivityStatus::Failed),
+            make_activity_state("publish", WorkflowActivityStatus::NotScheduled),
+        ]);
+        state.input = serde_json::json!({"publish": true});
+        (definition, state)
+    }
+
+    fn keys(activities: &[&ActivityDefinition]) -> Vec<String> {
+        activities.iter().map(|a| a.key.clone()).collect()
+    }
+
+    #[test]
+    fn test_condition_without_status_requires_completed_prerequisite() {
+        for render in [
+            WorkflowActivityStatus::Failed,
+            WorkflowActivityStatus::Skipped,
+        ] {
+            let (definition, state) =
+                publish_after_render(vec![conditional("render", "{{ INPUT.publish }}")], render);
+            assert!(
+                find_ready_activities(&definition, &state)
+                    .unwrap()
+                    .is_empty(),
+                "publish ran after render was {render:?}"
+            );
+            assert_eq!(
+                keys(&find_skipped_activities(&definition, &state).unwrap()),
+                ["publish"]
+            );
+        }
+    }
+
+    #[test]
+    fn test_condition_without_status_runs_after_completed_prerequisite() {
+        let (definition, state) = publish_after_render(
+            vec![conditional("render", "{{ INPUT.publish }}")],
+            WorkflowActivityStatus::Completed,
+        );
+        assert_eq!(
+            keys(&find_ready_activities(&definition, &state).unwrap()),
+            ["publish"]
+        );
+    }
+
+    #[test]
+    fn test_condition_reading_prerequisite_status_runs_after_failure_or_skip() {
+        for (render, condition) in [
+            (
+                WorkflowActivityStatus::Failed,
+                "{{ render.status == 'failed' }}",
+            ),
+            (
+                WorkflowActivityStatus::Skipped,
+                "{{ render.status == 'skipped' }}",
+            ),
+            (
+                WorkflowActivityStatus::Failed,
+                "{{ render.status | upper == 'FAILED' }}",
+            ),
+            (
+                WorkflowActivityStatus::Failed,
+                "{% if render.status != 'completed' %}true{% endif %}",
+            ),
+        ] {
+            let (definition, state) =
+                publish_after_render(vec![conditional("render", condition)], render);
+            assert_eq!(
+                keys(&find_ready_activities(&definition, &state).unwrap()),
+                ["publish"],
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_condition_reading_another_steps_status_does_not_opt_out() {
+        let (definition, state) = publish_after_render(
+            vec![conditional("render", "{{ other.status == 'failed' }}")],
+            WorkflowActivityStatus::Failed,
+        );
+        assert!(
+            find_ready_activities(&definition, &state)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            keys(&find_skipped_activities(&definition, &state).unwrap()),
+            ["publish"]
+        );
+    }
+
+    #[test]
+    fn test_condition_on_failed_prerequisite_result_skips_without_template_error() {
+        for render in [
+            WorkflowActivityStatus::Failed,
+            WorkflowActivityStatus::Skipped,
+        ] {
+            let (definition, state) = publish_after_render(
+                vec![conditional("render", "{{ render.result.ok == true }}")],
+                render,
+            );
+            let (skipped, unresolvable) =
+                find_skipped_or_unresolvable_activities(&definition, &state).unwrap();
+            assert_eq!(keys(&skipped), ["publish"]);
+            assert!(unresolvable.is_empty(), "{render:?}");
+        }
+    }
+
+    #[test]
+    fn test_another_applicable_dependency_runs_the_step_after_a_failure() {
+        let definition = WorkflowDefinition {
+            name: "test".to_string(),
+            settings: None,
+            activities: vec![
+                make_activity_def("render", None),
+                make_activity_def("fallback", None),
+                make_activity_def(
+                    "publish",
+                    Some(vec![
+                        conditional("render", "{{ INPUT.publish }}"),
+                        conditional("fallback", "{{ INPUT.publish }}"),
+                    ]),
+                ),
+            ],
+        };
+        let mut state = make_workflow_state(vec![
+            make_activity_state("render", WorkflowActivityStatus::Failed),
+            make_activity_state("fallback", WorkflowActivityStatus::Completed),
+            make_activity_state("publish", WorkflowActivityStatus::NotScheduled),
+        ]);
+        state.input = serde_json::json!({"publish": true});
+        assert_eq!(
+            keys(&find_ready_activities(&definition, &state).unwrap()),
+            ["publish"]
+        );
+    }
+
+    // ============================================================================
+    // What a workflow's success is, and when it can no longer be reached (#83)
+    // ============================================================================
+
+    use WorkflowActivityStatus::{Completed, Failed, NotScheduled, Pending, Skipped};
+
+    /// `draft`, then `deliver` on it; `extra` on its own; `note` on `extra`
+    /// if `INPUT.note`. With `success` as its `settings.success`, if given.
+    fn workflow_with_success(
+        success: Option<(&[&str], &[&str])>,
+        statuses: [WorkflowActivityStatus; 4],
+    ) -> (WorkflowDefinition, WorkflowState) {
+        let names = |keys: &[&str]| {
+            (!keys.is_empty()).then(|| keys.iter().map(|k| k.to_string()).collect())
+        };
+        let definition = WorkflowDefinition {
+            name: "test".to_string(),
+            settings: success.map(|(all_of, any_of)| crate::workflow::WorkflowSettings {
+                success: Some(crate::workflow::SuccessSettings {
+                    all_of: names(all_of),
+                    any_of: names(any_of),
+                }),
+                ..Default::default()
+            }),
+            activities: vec![
+                make_activity_def("draft", None),
+                make_activity_def(
+                    "deliver",
+                    Some(vec![ActivityRelationship {
+                        activity_key: "draft".to_string(),
+                        conditions: None,
+                        is_back_edge: false,
+                    }]),
+                ),
+                make_activity_def("extra", None),
+                make_activity_def("note", Some(vec![conditional("extra", "{{ INPUT.note }}")])),
+            ],
+        };
+        let [draft, deliver, extra, note] = statuses;
+        let mut state = make_workflow_state(vec![
+            make_activity_state("draft", draft),
+            make_activity_state("deliver", deliver),
+            make_activity_state("extra", extra),
+            make_activity_state("note", note),
+        ]);
+        state.input = serde_json::json!({"note": false});
+        (definition, state)
+    }
+
+    fn out_of_reach(
+        success: Option<(&[&str], &[&str])>,
+        statuses: [WorkflowActivityStatus; 4],
+    ) -> Option<String> {
+        let (definition, state) = workflow_with_success(success, statuses);
+        success_out_of_reach(&definition, &state).unwrap()
+    }
+
+    fn met(success: Option<(&[&str], &[&str])>, statuses: [WorkflowActivityStatus; 4]) -> bool {
+        let (definition, state) = workflow_with_success(success, statuses);
+        is_success_met(&definition, &state)
+    }
+
+    #[test]
+    fn test_without_success_any_failure_puts_it_out_of_reach() {
+        assert_eq!(
+            out_of_reach(None, [Completed, Pending, Pending, NotScheduled]),
+            None
+        );
+        // A skip is not a failure
+        assert_eq!(
+            out_of_reach(None, [Completed, Completed, Completed, Skipped]),
+            None
+        );
+        assert_eq!(
+            out_of_reach(None, [Completed, Pending, Failed, NotScheduled]),
+            Some(ACTIVITIES_FAILED.to_string())
+        );
+    }
+
+    #[test]
+    fn test_without_success_it_is_met_when_nothing_failed() {
+        assert!(met(None, [Completed, Completed, Completed, Skipped]));
+        assert!(!met(None, [Completed, Completed, Failed, Skipped]));
+    }
+
+    #[test]
+    fn test_all_of_is_out_of_reach_when_a_named_activity_failed_or_was_skipped() {
+        let success = Some((&["deliver"][..], &[][..]));
+        // An activity it does not name failed: still in reach
+        assert_eq!(
+            out_of_reach(success, [Completed, Pending, Failed, NotScheduled]),
+            None
+        );
+        assert_eq!(
+            out_of_reach(success, [Completed, Failed, Pending, NotScheduled]),
+            Some(ACTIVITIES_FAILED.to_string())
+        );
+        assert_eq!(
+            out_of_reach(success, [Completed, Skipped, Pending, NotScheduled]),
+            Some("The success condition was not met: `deliver` did not complete".to_string())
+        );
+    }
+
+    /// `draft` failed, so `deliver` will be skipped by the next skip pass:
+    /// that counts before it is applied
+    #[test]
+    fn test_all_of_counts_the_skips_a_failure_will_cause() {
+        let success = Some((&["deliver"][..], &[][..]));
+        let (definition, state) =
+            workflow_with_success(success, [Failed, NotScheduled, Pending, NotScheduled]);
+
+        assert_eq!(
+            success_out_of_reach(&definition, &state).unwrap(),
+            Some(ACTIVITIES_FAILED.to_string())
+        );
+        // The state itself is not changed
+        assert_eq!(state.activities["deliver"].status, NotScheduled);
+    }
+
+    /// A named activity on a branch not taken: nothing failed, and the
+    /// reason names it
+    #[test]
+    fn test_all_of_counts_a_skip_with_nothing_failed() {
+        let success = Some((&["deliver", "note"][..], &[][..]));
+        assert_eq!(
+            out_of_reach(success, [Completed, Completed, Completed, NotScheduled]),
+            Some("The success condition was not met: `note` did not complete".to_string())
+        );
+    }
+
+    #[test]
+    fn test_any_of_is_out_of_reach_only_when_every_named_activity_is() {
+        let success = Some((&[][..], &["deliver", "extra"][..]));
+        assert_eq!(
+            out_of_reach(success, [Completed, Failed, Pending, NotScheduled]),
+            None
+        );
+        assert_eq!(
+            out_of_reach(success, [Completed, Failed, Failed, NotScheduled]),
+            Some(ACTIVITIES_FAILED.to_string())
+        );
+        assert_eq!(
+            out_of_reach(success, [Completed, Skipped, Skipped, Skipped]),
+            Some(
+                "The success condition was not met: `deliver`, `extra` did not complete"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_success_is_met_by_what_it_names() {
+        let all_of = Some((&["deliver"][..], &[][..]));
+        assert!(met(all_of, [Completed, Completed, Failed, Skipped]));
+        assert!(!met(all_of, [Completed, Skipped, Completed, Skipped]));
+        assert!(!met(all_of, [Completed, Pending, Completed, Skipped]));
+
+        let any_of = Some((&[][..], &["deliver", "extra"][..]));
+        assert!(met(any_of, [Completed, Failed, Completed, Skipped]));
+        assert!(!met(any_of, [Failed, Skipped, Failed, Skipped]));
+
+        // Both given: both must hold
+        let both = Some((&["draft"][..], &["deliver", "extra"][..]));
+        assert!(met(both, [Completed, Failed, Completed, Skipped]));
+        assert!(!met(both, [Failed, Skipped, Completed, Skipped]));
+        assert!(!met(both, [Completed, Failed, Failed, Skipped]));
     }
 }
