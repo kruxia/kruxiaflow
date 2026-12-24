@@ -327,6 +327,13 @@ jobs:
 3. **Descriptive names**: `test_workflow_submission_with_invalid_json_returns_422`
 4. **Test error paths**: Not just happy paths
 5. **Avoid flaky tests**: Use `serial_test` for shared resources
+6. **Timing bounds that hold under load**: A full parallel run is slow, and
+   event delivery waits for every open writing transaction on the PostgreSQL
+   instance, other tests' included. So start the clock where the behaviour
+   under test starts (after a publish returns, not before), and set the bound
+   far from what the alternative would take: a test that a wake shortens a
+   30 s idle wait can allow 10 s, not 1 s. A control test can check that the
+   alternative misses the bound (`test_unannounced_event_waits_past_the_wake_bound`).
 
 ### Database Tests
 
@@ -345,6 +352,31 @@ async fn test_database_operation() {
         .expect("Migrations failed");
     
     // Test implementation
+}
+```
+
+### Tests That Change Environment Variables
+
+The tests in one binary share one process environment. A plain `cargo test` runs them in parallel inside that process; nextest gives each test a process of its own. So a test that changes a variable another test reads:
+
+1. puts it back with `EnvVarGuard` (`kruxiaflow/src/test_env.rs`), which restores the variable when the test ends, even if it fails;
+2. is `#[serial]`, and so is every test that reads that variable.
+
+`#[sqlx::test]` reads `DATABASE_URL` as each test starts, so `#[serial]` goes below it, where it also covers that read:
+
+```rust
+#[sqlx::test(migrations = "../migrations")]
+#[serial]
+async fn test_with_database(pool: PgPool) {
+    // ...
+}
+
+#[test]
+#[serial]
+fn test_database_url_from_env() {
+    let _database_url = crate::test_env::EnvVarGuard::new("DATABASE_URL");
+    unsafe { std::env::set_var("DATABASE_URL", "postgres://localhost/test") };
+    // ...
 }
 ```
 
