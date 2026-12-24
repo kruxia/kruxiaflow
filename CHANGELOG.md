@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. `deliver_signal` no longer takes an event source, and
   `SubscriptionService::release_signal`, which undid a mark after a failed
   publish, is gone.
+- **A step's wait survives a restart**
+  ([#54](https://github.com/kruxia/kruxiaflow/issues/54)). A step that begins
+  to wait for a signal opens its subscription, then publishes
+  `ActivityWaiting`. If the engine stopped between the two, the event that
+  made the step ready was processed again on restart, opening the
+  subscription failed with "already exists", and the step failed with
+  `SIGNAL_SUBSCRIPTION_FAILED`. Since 0.15.0 that fails the workflow, unless
+  its `settings.success` does not need the step. Opening the same round's
+  wait again now finds the open one, and the step waits on it with its
+  original timeout.
 
 ## [0.15.1] - 2026-12-23
 
