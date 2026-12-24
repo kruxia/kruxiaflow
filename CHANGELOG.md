@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A worker's report is never recorded without its event**
+  ([#55](https://github.com/kruxia/kruxiaflow/issues/55)). A completion or
+  failure marked the activity's queue row, then published
+  `ActivityCompleted` or `ActivityFailed` as a separate write. If the
+  engine stopped between the two, the row was completed (or failed) with no
+  event behind it: the claim timeout never ran the step again, and its
+  workflow stayed `running` for good. Both now commit in one transaction,
+  so a stop leaves the step running under its claim, to run again after the
+  claim timeout. `ActivityWorkerService::new` no longer takes an event
+  source.
+- **An activity failed by its timeout is never recorded without its event**
+  ([#85](https://github.com/kruxia/kruxiaflow/issues/85)). An activity that
+  passed its timeout with no retries left was marked failed on its queue
+  row, and `ActivityFailed` was then published as a separate write. If the
+  engine stopped between the two, or the publish failed (it was only
+  logged), the row was failed with no event: the sweep reads only running
+  rows, so nothing found it again, and its workflow stayed `running` for
+  good. The queue now writes the event in the transaction that marks the
+  row, so a stop leaves the row running and past its timeout, and the next
+  sweep fails it with its event.
+  - **API:** `ActivityQueue::reclaim_stale_activities` writes the event of
+    each activity it marks failed (`StaleActivityInfo::timed_out_event`); a
+    caller publishes nothing for what it returns.
+- **A signal is never taken without its event**
+  ([#56](https://github.com/kruxia/kruxiaflow/issues/56)). Signaling a
+  waiting step marked its wait signaled, then published `ActivitySignaled`
+  as a separate write. If the engine stopped between the two, the wait
+  stayed signaled with no event: the step waited for good, and every later
+  signal was refused with "No waiting activity found". Both now commit in
+  one transaction, so a stop leaves the wait open for the signal to be sent
+  again. `deliver_signal` no longer takes an event source, and
+  `SubscriptionService::release_signal`, which undid a mark after a failed
+  publish, is gone.
 - **A step's wait survives a restart**
   ([#54](https://github.com/kruxia/kruxiaflow/issues/54)). A step that begins
   to wait for a signal opens its subscription, then publishes
