@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     result now fails once its retries are spent, and its workflow with it
     unless `settings.success` does not need the step.
 
+## [0.15.2] - 2026-12-23
+
 ### Fixed
 
 - **A worker's report is never recorded without its event**
