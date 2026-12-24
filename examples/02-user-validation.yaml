@@ -1,5 +1,5 @@
 name: validate_user
-description: Validate user email and store result in database with conditional branching
+# Validate user email and store result in database with conditional branching
 
 activities:
   # Step 1: Echo the input so conditional branches can check the "valid" field

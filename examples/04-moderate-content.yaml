@@ -1,5 +1,5 @@
 name: moderate_content
-description: Use LLM to moderate user content with cost control and retry
+# Use LLM to moderate user content with cost control and retry
 
 activities:
   - key: analyze_content

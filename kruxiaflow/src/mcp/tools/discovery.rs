@@ -47,9 +47,10 @@ pub struct ListWorkflowDefinitions {
     name = "get_workflow_definition",
     description = "Get the full structure of a deployed workflow definition.\n\
         \n\
-        Returns all activities, their dependencies (depends_on), settings (retry, timeout, \
-        budget), and other configuration. If no version is specified, returns the latest \
-        deployed version.\n\
+        Returns the workflow's own settings (timeout, max_retries, budget, and success: \
+        the activities whose completion makes the workflow a success), and all activities \
+        with their dependencies (depends_on), settings (retry, timeout, budget), and other \
+        configuration. If no version is specified, returns the latest deployed version.\n\
         \n\
         When to use: After list_workflow_definitions to inspect a specific workflow before \
         submitting it, or to understand its structure for monitoring.",
@@ -292,7 +293,7 @@ impl GetWorkflowAuthoringGuide {
                      before choosing a model, and estimate_workflow_cost before \
                      submitting with a budget.",
             "yaml_structure": {
-                "description": "Top-level structure of a workflow definition file",
+                "description": "Top-level structure of a workflow definition file. A definition has only the keys described here: any other key (a description, a version, a misspelt key) is refused when the workflow is validated or deployed, with the keys that exist. Only an activity's parameters are free-form. Put a description in a YAML comment",
                 "required_fields": {
                     "name": "Unique workflow identifier (lowercase letters, digits, hyphens, underscores)",
                     "activities": "LIST of activity definitions (at least one required). Each entry carries its unique identifier in the 'key' field — a map keyed by activity name is NOT accepted."
@@ -303,7 +304,7 @@ impl GetWorkflowAuthoringGuide {
                     "parameters": "Key-value map passed to the activity at runtime. Supports template expressions.",
                     "depends_on": "List of activity keys that must complete before this one starts. Each entry can be a plain key or {activity_key, conditions}.",
                     "dependency_of": "Inverse of depends_on — declares that other activities depend on this one. Normalised to depends_on internally.",
-                    "settings": "Per-activity settings: retry, timeout_seconds, budget, cache, delay / scheduled_for, wait_for_signal, iteration_limit (see settings_configuration). Unknown keys are silently ignored, so spell them exactly",
+                    "settings": "Per-activity settings: retry, timeout_seconds, budget, cache, delay / scheduled_for, wait_for_signal, iteration_limit (see settings_configuration). streaming is not a setting: it goes on the activity",
                     "outputs": "Optional: declare the activity's outputs, e.g. [{name: report, type: file}] to keep a file it writes as a workflow file",
                     "iteration_scoped": "If true, outputs are stored per-loop iteration (default: false)",
                     "iteration_limit": "Max loop iterations (also accepted under settings). At the limit the loop stops: the activity is not run again, and nothing fails",
@@ -349,7 +350,7 @@ impl GetWorkflowAuthoringGuide {
             },
             "settings_configuration": {
                 "retry_policy": {
-                    "description": "How to retry a failed activity",
+                    "description": "How to retry a failed activity. An activity without a retry block is retried as often as max_retries in the workflow's own top-level settings says (tries after the first: 0 for none), or 3 times if the workflow gives none",
                     "fields": {
                         "max_attempts": "Total attempts including the first try (default: 1 = no retry)",
                         "strategy": "exponential (default) or fixed",
@@ -612,12 +613,19 @@ pub async fn run_get_workflow_definition(
             let activities: serde_json::Value = serde_json::to_value(&def.activities)
                 .map_err(|e| CallToolError::from_message(format!("Serialization error: {e}")))?;
 
-            serde_json::json!({
+            let mut response = serde_json::json!({
                 "name": def.name,
                 "version": def.version,
                 "activities": activities,
                 "created_at": def.created_at.to_rfc3339(),
-            })
+            });
+            // The workflow's own settings, left out when it has none
+            if let Some(settings) = &def.settings {
+                response["settings"] = serde_json::to_value(settings).map_err(|e| {
+                    CallToolError::from_message(format!("Serialization error: {e}"))
+                })?;
+            }
+            response
         }
         None => {
             let version_label = params.version.as_deref().unwrap_or("latest");
@@ -812,6 +820,116 @@ pub async fn run_check_system_health(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_json(result: &CallToolResult) -> serde_json::Value {
+        let text_content = result.content[0].as_text_content().unwrap();
+        serde_json::from_str(&text_content.text).unwrap()
+    }
+
+    async fn deploy(pool: &PgPool, yaml: &str) {
+        let definition = kruxiaflow_core::workflow::WorkflowDefinition::from_yaml(yaml).unwrap();
+        kruxiaflow_core::WorkflowDefinitionRepository::new(pool.clone())
+            .store(definition)
+            .await
+            .unwrap();
+    }
+
+    /// The tool returns the workflow's own settings as they were deployed (#93)
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_get_workflow_definition_returns_settings(pool: PgPool) {
+        deploy(
+            &pool,
+            r#"
+name: with_settings
+settings:
+  timeout: 600
+  max_retries: 1
+  budget:
+    limit: 2.50
+    action: abort
+  success:
+    all_of: [report]
+activities:
+  - key: report
+    worker: w
+    activity_name: report
+"#,
+        )
+        .await;
+
+        let result = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "with_settings".to_string(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        let body = extract_json(&result);
+
+        assert_eq!(body["name"], "with_settings");
+        assert_eq!(body["activities"][0]["key"], "report");
+        let settings = &body["settings"];
+        assert_eq!(settings["timeout"], 600);
+        assert_eq!(settings["max_retries"], 1);
+        assert_eq!(settings["budget"]["action"], "abort");
+        assert_eq!(
+            settings["budget"]["limit"]
+                .to_string()
+                .trim_matches('"')
+                .parse::<f64>()
+                .unwrap(),
+            2.5
+        );
+        assert_eq!(
+            settings["success"],
+            serde_json::json!({"all_of": ["report"]})
+        );
+
+        // The same by version
+        let version = body["version"].as_str().unwrap().to_string();
+        let by_version = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "with_settings".to_string(),
+                version: Some(version),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(extract_json(&by_version)["settings"], *settings);
+    }
+
+    /// A definition with no settings has no `settings` key (#93)
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_get_workflow_definition_without_settings(pool: PgPool) {
+        deploy(
+            &pool,
+            r#"
+name: without_settings
+activities:
+  - key: report
+    worker: w
+    activity_name: report
+"#,
+        )
+        .await;
+
+        let result = run_get_workflow_definition(
+            &pool,
+            &GetWorkflowDefinition {
+                name: "without_settings".to_string(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        let body = extract_json(&result);
+
+        assert_eq!(body["name"], "without_settings");
+        assert!(body.get("settings").is_none());
+    }
 
     #[test]
     fn test_list_activities_returns_correct_count() {
@@ -1159,9 +1277,9 @@ mod tests {
     }
 
     /// Activity-level keys and parameters in the guide's examples must be
-    /// real, and each example must give its activity's required parameters:
-    /// unknown keys are silently ignored, and `streaming` under settings is
-    /// overwritten by the activity-level field
+    /// real, and each example must give its activity's required parameters.
+    /// The parser refuses unknown keys and `streaming` under settings itself
+    /// (#87); the checks here say which example it was
     #[test]
     fn test_guide_examples_use_real_keys_and_parameters() {
         const ACTIVITY_KEYS: &[&str] = &[

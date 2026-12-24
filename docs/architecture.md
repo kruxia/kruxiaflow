@@ -122,6 +122,9 @@ flowchart TB
 *File Management*:
 - `GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/output` - Get activity output with file list
 - `GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Download activity file
+- `POST /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Upload activity file
+- `DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}` - Delete activity file
+- `DELETE /api/v1/workflows/{workflow_id}/files` - Delete all of a workflow's files
 
 **WebSocket Token Streaming**:
 
@@ -386,15 +389,23 @@ the limits, so it needs no estimate of what an activity will spend:
   `Budget exceeded before execution: ...`, a zero-cost `activity_costs` row
   with `budget_event = 'abort'` records the refusal, and a retry the queue
   had already requeued is withdrawn with `ActivityQueue::cancel_pending`.
+  An activity refused before it is scheduled fails through a terminal
+  `ActivityFailed` event (`error_code: BUDGET_EXCEEDED`), as a worker's
+  failure does (`fail_unscheduled_activity`): the orchestrator does not set
+  it failed in place, because only an event starts the evaluation that
+  follows a failure.
   The check comes before the activity takes a held signal or opens a signal
   wait, and again when its wait ends. `llm_prompt` and `embedding` are
   checked on an estimate of their own cost as well, as before.
-- **The rest of the workflow is not touched.** A refused activity is a failed
-  activity: its dependents are skipped by the ordinary dependency evaluation
-  (unless a condition picks the failure), activities that do not depend on it
-  are scheduled and run as usual, and the workflow ends as failed when
-  nothing is left. Spending a budget does not fail the workflow, withdraw
-  queued work or close waits.
+- **A refused activity is a failed activity,** and what follows is what
+  follows any failure (see [How a Workflow Ends](#how-a-workflow-ends)).
+  Without `settings.success` the workflow fails with it: nothing more is
+  scheduled, and queued work is withdrawn. With `settings.success`, if what
+  it names can still complete, the workflow carries on: a step whose
+  condition picks the failure runs (it has to be exempt from the budget, or
+  it is refused too), and the refused activity's other dependents are
+  skipped. Spending a budget does not by itself fail a workflow: only the
+  refusal of an activity does.
 - **The action** is the one the activity's own budget states, else the
   workflow's, else `abort`, so a limit given only at submission is enforced.
   A budget with a limit always states one: `BudgetSettings` is deserialized
@@ -1075,10 +1086,17 @@ Downstream activities reference artifacts using special template syntax:
    Authorization: Bearer {token}
    ```
 
-4. **Cleanup**: Files deleted when workflow completes or expires
-   - Configurable retention period per workflow
-   - Automatic cleanup via background job
-   - CASCADE delete when workflow is deleted
+4. **Removal**: Files are kept until a client deletes them
+   ```http
+   DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}
+   DELETE /api/v1/workflows/{workflow_id}/files
+   Authorization: Bearer {token}
+   ```
+   - Kruxia Flow never removes a file itself: not when the workflow ends, and not after any period. A client that wants a retention period keeps it, and deletes the files when it is over
+   - The first request removes one file (204, or 404 if there is none); the second removes every file of the workflow and answers with how many there were
+   - The workflow, its events and its outputs are kept. An output that names a deleted file still names it, and a download of it answers 404
+   - Any valid token may delete any workflow's files, as it may read or replace them: tokens carry no scopes and a workflow has no owner
+   - Retention by the engine is postponed: see [post-mvp.md](post-mvp.md#retention-of-workflow-files)
 
 See [File Management](#file-management-external-workers) for complete API documentation.
 
@@ -1100,9 +1118,6 @@ KRUXIAFLOW_STORAGE_S3_PREFIX=kruxiaflow/artifacts   # optional key prefix
 # Post-MVP: Local filesystem
 KRUXIAFLOW_STORAGE_PROVIDER=filesystem
 KRUXIAFLOW_STORAGE_FILESYSTEM_PATH=/var/lib/kruxiaflow/artifacts
-
-# Default retention (all providers)
-KRUXIAFLOW_ARTIFACT_RETENTION_DAYS=7
 ```
 
 **Storage Backend Comparison**:
@@ -1117,7 +1132,7 @@ KRUXIAFLOW_ARTIFACT_RETENTION_DAYS=7
 - **Uploads stream**: files under 8 MiB are written with one PUT; larger files use multipart upload (8 MiB parts, 2 in flight), so memory per upload stays around 24 MiB regardless of file size. A failed upload stream aborts its multipart upload.
 - **Each upload writes a new object** (keyed by a fresh UUIDv7 `upload_id`), then the metadata row is switched to it and the replaced object is deleted. A row therefore always describes exactly the object it names, and a download that races an overwrite gets either the whole old file or the whole new one.
 - **Key segments are percent-encoded**, so an activity key or filename containing `/` cannot collide with another file.
-- **Deletes remove the row first**, then the object. If the object delete fails, the result is an unreferenced object (storage cost, logged as a warning) rather than a row pointing at a missing object.
+- **Deletes remove the object first, then the row.** If the object store refuses, the row stays and the delete can be asked for again; the other order would leave an object that no row names and no request can remove. If removing the row fails after the object is gone, the row names a missing object (a download of it fails) until the delete is asked for again, which then succeeds: a missing object counts as deleted. No transaction is open while the object store is called, since it can retry for minutes. Replacing a file keeps the other order (new object, row switched, old object deleted), so a failed delete there leaves an unreferenced object, logged as a warning.
 - **Switching providers strands nothing**: the s3 provider reads and deletes Large Object rows written by the postgresql provider, and overwriting such a file moves it to S3 and unlinks the Large Object. Going back, the postgresql provider reports files stored in S3 as `WrongProvider` errors rather than corrupting them.
 - **Recommended bucket lifecycle rule**: abort incomplete multipart uploads after a day, so a process that dies mid-upload leaves nothing behind.
 - **IAM permissions needed**: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` on the bucket (or prefix).
@@ -1129,7 +1144,7 @@ PostgreSQL provides a Large Objects API specifically for binary data:
 - Transactional (ACID guarantees)
 - Efficient streaming (read/write in chunks)
 - Up to 2GB per object (sufficient for most workflows)
-- Automatic cleanup via `lo_unlink()`
+- Removed with `lo_unlink()`, in the transaction that deletes or replaces the file's row
 
 Schema stores reference to large object:
 ```sql
@@ -1153,15 +1168,14 @@ CREATE TABLE workflow_artifacts (
 **Complete ETL Example Using Artifacts**:
 
 ```yaml
-workflow: data_pipeline
-version: "1.0"
-description: "ETL pipeline with large file handling via artifacts"
+name: data_pipeline
+# ETL pipeline with large file handling via artifacts
 
 activities:
   # Step 1: Extract - Download large CSV from external source
   - key: extract_data
     worker: data
-    name: download_file
+    activity_name: download_file
     parameters:
       source_url: "{{ARG.source_url}}"
       artifact_key: "raw_data.csv"
@@ -1175,7 +1189,7 @@ activities:
   # Step 2: Transform - Process the data
   - key: transform_data
     worker: data
-    name: transform_csv
+    activity_name: transform_csv
     parameters:
       # Use artifact reference, not inline data
       input_file: "{{ARTIFACT.extract_data.artifact_ref}}"
@@ -1191,7 +1205,7 @@ activities:
   # Step 3: Validate - Check data quality
   - key: validate_data
     worker: data
-    name: validate_csv
+    activity_name: validate_csv
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       validation_rules: "{{ARG.validation_rules}}"
@@ -1207,7 +1221,7 @@ activities:
   # Step 4: Load - Upload to destination
   - key: load_data
     worker: data
-    name: upload_file
+    activity_name: upload_file
     parameters:
       input_file: "{{ARTIFACT.transform_data.artifact_ref}}"
       destination: "{{ARG.destination_url}}"
@@ -1263,7 +1277,7 @@ activities:
 - ✅ **Storage Backend**: Files stored in WorkflowStorage (PostgreSQL Large Objects by default, or S3-compatible object storage)
 - ✅ **HTTP Integration**: HTTP activities support file download (GET) and upload (POST multipart/form-data)
 - ✅ **Streaming**: Large files handled via streaming (no full memory load)
-- ✅ **Automatic Cleanup**: Files automatically deleted when workflow completes
+- ✅ **Removal on request**: A file, or all of a workflow's files, is deleted with `DELETE`; nothing is deleted automatically
 
 **Parallel File Processing** (Example 3):
 ```yaml
@@ -1735,6 +1749,98 @@ sqlx::query!(
 - **Batch scheduling**: All ready activities scheduled in single transaction (idempotent via UNIQUE constraint)
 - **AND semantics**: Fan-in activities require ALL unconditional dependencies to be satisfied (not just some)
 
+### How a Workflow Ends
+
+> **Decided 2026-12-23 ([#83](https://github.com/kruxia/kruxiaflow/issues/83), [#78](https://github.com/kruxia/kruxiaflow/issues/78), [#80](https://github.com/kruxia/kruxiaflow/issues/80), [#81](https://github.com/kruxia/kruxiaflow/issues/81)).** These rules are settled. A change that contradicts one of them is not a bug fix or a feature: the rule has to be changed here first, by decision, and only then the code. A proposal that needs an exception to one of them is refused on that ground.
+
+**The rules**
+
+1. **A workflow fails at the moment its success can no longer be reached.** It does not run on to see what else happens.
+2. **A failed workflow is done.** From that moment nothing is scheduled. Nothing runs *because* a workflow failed: there is no failure handler, no cleanup step and no step after the end. What follows a failure belongs to the caller, which reads the workflow's status or lists the workflows that failed.
+3. **What success is, is the definition's to say.**
+   - Without `settings.success`, a workflow has succeeded when no activity failed. So the first activity to fail for good (its retries spent, or refused before it ran) fails the workflow.
+   - With `settings.success`, it has succeeded when every activity `all_of` names completed and, if `any_of` names any, at least one of them did. The failure of an activity the setting does not need is then not the workflow's failure.
+4. **A step conditioned on a failure is a way to still succeed, never a reaction to the workflow's failure.** `{{ step.status == 'failed' }}` runs a fallback while success is in reach. It cannot be used to run something after the workflow has failed, because by then nothing is scheduled.
+5. **A definition with a dependency that can never apply is refused.** A dependency that holds only when its prerequisite failed, where that failure always fails the workflow, is a step that can never run: without `settings.success` every such dependency, and with it one whose prerequisite the setting needs.
+6. **A workflow ends `completed` only when every activity has ended.** It does not end as soon as what its success names has completed.
+7. **The first terminal status stands.** A workflow that failed is not later completed or cancelled, and the other way round.
+
+**What these rule out.** Each of these has been proposed and is not to be built without changing the rules above:
+
+| Proposal                                                              | Why not                                                                                          |
+|-----------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
+| A handler or step that runs when a workflow fails (`on_failure`, #80) | Rule 2: it is work after the end, with exemptions from the budget, the sweep and the retry rules |
+| A `finally` or cleanup step that runs whatever happened               | Rule 2                                                                                           |
+| Carrying on after a failure and reporting `failed` at the end         | Rule 1: this was the behaviour through 0.14.0, and left a failed workflow doing work             |
+| A failure branch whose job is to record or announce the failure       | Rules 4 and 5, unless the definition names that step as its success                              |
+| `fail_fast` as a setting                                              | Rule 1 is not optional; `settings.success` is how a definition carries on after a failure        |
+| Telling an activity it is on its last attempt (#81)                   | It exists to act on the coming failure from inside the workflow: the caller's job (rule 2)       |
+
+**When an activity fails for good**
+
+```mermaid
+flowchart TB
+    F["An activity fails for good<br/>(retries spent, or refused before it ran)"]
+    S{"Is settings.success set?"}
+    N{"Can what it names<br/>still complete?"}
+    WF["Workflow fails now<br/>• WorkflowFailed is published<br/>• nothing more is scheduled"]
+    RUN["Workflow is still running<br/>• a step conditioned on the failure runs<br/>• other dependents are skipped"]
+    END{"Has every activity ended?"}
+    DONE["Workflow ends completed<br/>(the failed activity stays failed)"]
+
+    F --> S
+    S -->|no| WF
+    S -->|yes| N
+    N -->|no| WF
+    N -->|yes| RUN
+    RUN --> END
+    END -->|"yes, and success holds"| DONE
+    END -->|no| RUN
+```
+
+**How it is carried out**
+
+- **The check** (`success_out_of_reach`, `core/src/orchestrator/dependency_evaluator.rs`) runs before each scheduling pass of `process_workflow_event`, so nothing is scheduled in the pass that finds success lost.
+  - Without `settings.success`: an activity is `failed`.
+  - With it: an activity `all_of` names, or every activity `any_of` names, is `failed` or `skipped`. A skip counts before it is applied: an activity the next skip pass would skip, and whatever that decides in turn, is as good as skipped.
+- **Success can be lost with nothing failed.** An activity the setting names can be on a branch that was not taken, and so skipped. The workflow fails then too, and its reason names the activities that did not complete; otherwise the reason is `One or more activities failed`, and the API reports the failed activity's error.
+- **Ending.** The orchestrator publishes `WorkflowFailed` and sets the status. The pass that processes that event withdraws the queue rows no worker has claimed, closes open signal waits, discards held signals, and marks as `skipped` every activity that had not started (not scheduled, waiting for a signal, or queued and now withdrawn). A workflow failed from outside its activities, by its timeout, ends the same way, as a cancelled one does.
+- **An activity a worker is already running is not interrupted.** It was scheduled while the workflow could still succeed. It finishes, its outputs and cost are recorded, and nothing follows it. A retry the queue had requeued is withdrawn (`retry_in_ended_workflow`).
+- **Deployment** refuses a definition that breaks rule 5 (`core/src/workflow/success.rs`), with a message that says which dependency and why. It decides from the definition alone, and only what it can be sure of: a condition that reads nothing but the prerequisite's status, and is false for `completed` and for `skipped`. A condition that also reads an input or a result is not decided, and at run time simply never applies.
+- **`settings.success` is validated at deployment:** every name is an activity of the workflow, a list that is given is not empty, and at least one of the two lists is given.
+
+**Examples**
+
+```yaml
+# A fallback: `best` may fail without failing the workflow
+name: answer_with_fallback
+settings:
+  success:
+    all_of: [deliver]
+activities:
+  - key: best
+    activity_name: llm_prompt
+    outputs: [result]
+  - key: fallback
+    activity_name: llm_prompt
+    outputs: [result]
+    depends_on:
+      - activity_key: best
+        conditions: ["{{best.status == 'failed'}}"]
+  - key: deliver
+    worker: w
+    activity_name: deliver
+    depends_on:
+      - activity_key: best
+        conditions: ["{{best.status == 'completed'}}"]
+      - activity_key: fallback
+        conditions: ["{{fallback.status == 'completed'}}"]
+```
+
+- `best` fails: `fallback` runs, `deliver` delivers its answer, and the workflow ends `completed` with `best` still `failed`.
+- `best` and `fallback` both fail: `deliver` can no longer complete, so the workflow fails when `fallback` does.
+- The same activities with no `settings.success` are refused at deployment: the workflow would fail when `best` does, and `fallback` could never run.
+
 ### Conditional Dependencies
 
 Dependencies can have conditions that determine whether they apply. Understanding the semantics is crucial for building correct workflows.
@@ -1790,17 +1896,24 @@ Dependencies can have conditions that determine whether they apply. Understandin
 
 #### Dependency Evaluation Truth Table
 
-| Dependency Status | Has Condition | Condition Value | Result                     |
-|-------------------|---------------|-----------------|----------------------------|
-| Completed         | No            | N/A             | **Satisfied**              |
-| Completed         | Yes           | `true`          | **Satisfied**              |
-| Completed         | Yes           | `false`         | Not applicable (ignored)   |
-| Skipped           | No            | N/A             | Cascades skip to dependent |
-| Skipped           | Yes           | any             | Not applicable (ignored)   |
-| Failed            | No            | N/A             | Cascades skip to dependent |
-| Failed            | Yes           | `true`          | **Satisfied** (explicit)   |
-| Failed            | Yes           | `false`         | Not applicable (ignored)   |
-| Pending/Running   | any           | any             | Not yet evaluable (wait)   |
+| Dependency Status | Has Condition              | Condition Value | Result                     |
+|-------------------|----------------------------|-----------------|----------------------------|
+| Completed         | No                         | N/A             | **Satisfied**              |
+| Completed         | Yes                        | `true`          | **Satisfied**              |
+| Completed         | Yes                        | `false`         | Not applicable (ignored)   |
+| Skipped           | No                         | N/A             | Cascades skip to dependent |
+| Skipped           | Yes, one reads its status  | `true`          | **Satisfied** (explicit)   |
+| Skipped           | Yes, one reads its status  | `false`         | Not applicable (ignored)   |
+| Skipped           | Yes, none reads its status | not evaluated   | Not applicable (ignored)   |
+| Failed            | No                         | N/A             | Cascades skip to dependent |
+| Failed            | Yes, one reads its status  | `true`          | **Satisfied** (explicit)   |
+| Failed            | Yes, one reads its status  | `false`         | Not applicable (ignored)   |
+| Failed            | Yes, none reads its status | not evaluated   | Not applicable (ignored)   |
+| Pending/Running   | any                        | any             | Not yet evaluable (wait)   |
+
+A conditional dependency whose prerequisite failed or was skipped applies only if one of its conditions reads that prerequisite's `status` (`{{ step.status == 'failed' }}`); otherwise its conditions are not evaluated (#78). See [Conditional Branching](conditional-branching.md#routing-on-a-failure-or-a-skip).
+
+The `Failed` rows are reached only in a workflow with `settings.success` whose success is still in reach: otherwise the failure has failed the workflow, and no dependency is evaluated again (see [How a Workflow Ends](#how-a-workflow-ends)).
 
 #### Converging Exclusive Paths
 
@@ -1868,7 +1981,7 @@ Templates use strict undefined: referring to a value that does not exist is an e
 
 - Its error starts with `TEMPLATE_ERROR:` and names the activity (or the condition) and the reason. It is not retried, because the template would fail the same way.
 - It fails through a terminal `ActivityFailed` event, like a worker failure. It was never queued, so no `ActivityScheduled` is recorded for it.
-- Normal failure handling follows. Dependents on a `status == 'failed'` branch run, other dependents are skipped (and their dependents, all the way down), and the workflow fails if nothing else can run.
+- What follows is what follows any failure (see [How a Workflow Ends](#how-a-workflow-ends)): the workflow fails with it, unless `settings.success` says it can still succeed, in which case a dependent whose condition picks the failure runs and the other dependents are skipped, all the way down.
 - The upstream activity whose completion triggered the scheduling is unaffected.
 - Conditions are evaluated only once every forward dependency of the activity is terminal, so a condition may read any of them, whatever order they complete in.
 - An LLM activity's retry resolves its parameters again for the budget check. If they no longer resolve, the queued retry is cancelled and the activity fails the same way. If a worker has already claimed the retry and its completion is processed before that failure, the activity completes with the retry's outputs instead.
@@ -1891,22 +2004,27 @@ The `{{activity.status}}` variable returns one of:
 
 #### Cascade Behavior
 
-When an activity is skipped or fails, downstream activities with unconditional dependencies are automatically skipped (cascade):
+When an activity is skipped, downstream activities with unconditional dependencies are automatically skipped (cascade):
 
 ```yaml
 - key: step1
+  depends_on:
+    - activity_key: check
+      conditions: ["{{ check.result.ok == true }}"]
 - key: step2
   depends_on: [step1]
 - key: step3
   depends_on: [step2]
 
-# If step1 fails:
-# - step1: failed
-# - step2: skipped (unconditional dep on failed activity)
+# If check completes with ok false:
+# - step1: skipped (its only dependency does not apply)
+# - step2: skipped (unconditional dep on skipped activity)
 # - step3: skipped (unconditional dep on skipped activity)
 ```
 
-This "fail-fast" behavior prevents workflows from hanging with activities stuck waiting for dependencies that can never be satisfied.
+This prevents workflows from hanging with activities stuck waiting for dependencies that can never be satisfied.
+
+A failed activity cascades the same way in a workflow that carries on after it (`settings.success`). In any other workflow the failure fails the workflow, and every activity that had not started is marked `skipped` as the workflow ends (see [How a Workflow Ends](#how-a-workflow-ends)).
 
 **A skip can also make an activity ready.** A branch on `{{ step.status == 'skipped' }}`, for example, becomes ready only once `step` is skipped:
 
@@ -2046,7 +2164,11 @@ Activities can be scheduled for future execution using delays or absolute timest
 A **schedule** is a first-class resource (`/api/v1/schedules`, table
 `workflow_schedules`) that submits a workflow definition on a cadence —
 standard 5-field crontab (optional IANA `timezone`, default UTC) or a fixed
-`interval_seconds`. The scheduler loop runs inside `serve` and the
+`interval_seconds`. A 5-field expression's day of the week is crontab's (0
+and 7 are Sunday, 1 is Monday): the scheduler rewrites it to day names before
+the `cron` crate parses it, because the crate numbers the days from 1 for
+Sunday. A 6- or 7-field expression (leading seconds, optional year) is handed
+to the crate as written and keeps the crate's numbering. The scheduler loop runs inside `serve` and the
 distributed `orchestrator` service (env-gated via
 `KRUXIAFLOW_SCHEDULER_ENABLED`, tick `KRUXIAFLOW_SCHEDULER_TICK_INTERVAL_MS`,
 batch `KRUXIAFLOW_SCHEDULER_BATCH_LIMIT`) and submits through
@@ -2066,6 +2188,9 @@ Semantics:
   previous run is non-terminal; `allow` always submits.
 - Re-enabling a disabled schedule recomputes `next_run_at` (a stale past-due
   time does not fire immediately).
+- When the scheduler starts it recomputes `next_run_at` for every enabled
+  cron schedule that is not yet due, so a time stored by a version that read
+  the expression differently is not kept.
 
 ### Activity Retry (Single Authority)
 
@@ -2079,13 +2204,24 @@ cap 300s). The decision is published in the `ActivityFailed` payload as
 `will_retry`, and the orchestrator **follows** it — bookkeeping only on
 retry; on terminal failure the activity fails in workflow state, skips
 propagate, and `WorkflowFailed` publishes within one poll interval with no
-restart required. Orchestrator-internal `ActivityFailed` publishers (poison
-events, stale-activity timeout, signal expiry, budget aborts) are terminal
-by construction (`will_retry: false`; absent also means false). A retry of
+restart required. Orchestrator-internal `ActivityFailed` publishers are
+terminal by construction (`will_retry: false`; absent also means false):
+poison events, stale-activity timeout, signal expiry, and an activity the
+orchestrator does not schedule (a template error, `TEMPLATE_ERROR`; a budget
+refusal, `BUDGET_EXCEEDED`; a signal wait that cannot be opened,
+`SIGNAL_SUBSCRIPTION_FAILED`). A retry of
 any activity whose budget is already reached, or of an LLM activity that
 would exceed one on its estimate, is withdrawn via
 `ActivityQueue::cancel_pending` and fails permanently, preserving budget
 enforcement on the retry path.
+
+The number of retries comes from the first of these that is given: the
+activity's `settings.retry.max_attempts` (total tries, so one less in the
+`max_retries` column), the workflow's `settings.max_retries`, the server's
+`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES` (3). The orchestrator resolves the
+first two when it schedules an activity
+(`WorkflowDefinition::retry_policy_for`) and queues it with the resulting
+`settings.retry`, so the queue reads one place.
 
 Event dedup is **attempt-aware**: the `workflow_events` unique index includes
 the payload's `attempt`, so each attempt's `ActivityFailed` (and retry
@@ -3374,8 +3510,6 @@ pub trait WorkflowStorage: Send + Sync {
         &self,
         workflow_id: Uuid,
     ) -> Result<Vec<StoredArtifact>>;
-
-    async fn cleanup_expired(&self) -> Result<usize>;
 }
 
 pub struct PostgresStorage { /* ... */ }      // MVP: PostgreSQL Large Objects
@@ -3836,31 +3970,31 @@ Declarative workflow definitions covering 70-80% of use cases. Activities are de
 
 ```yaml
 name: payment_processing
-description: Process payment with validation and authorization
+# Process payment with validation and authorization
 
 activities:
-  validate_payment:
-    activity: validate_card
+  - key: validate_payment
     worker: payments  # Optional - defaults to "std"
+    activity_name: validate_card
     parameters:
       card_token: "{{INPUT.card_token}}"
     outputs:
       - valid
       - reason
 
-  authorize_card:
-    activity: authorize
+  - key: authorize_card
     worker: payments
+    activity_name: authorize
     parameters:
       card_token: "{{INPUT.card_token}}"
-      authorization_id: "{{validate_payment.authorization_id}}"
     depends_on:
-      - validate_payment:
-          condition: "{{validate_payment.valid}} == true"
+      - activity_key: validate_payment
+        conditions:
+          - "{{validate_payment.valid == true}}"
 
-  capture_payment:
-    activity: capture
+  - key: capture_payment
     worker: payments
+    activity_name: capture
     depends_on:
       - authorize_card
 ```
@@ -3880,8 +4014,8 @@ activities:
 - `llm_prompt`: LLM completions with multi-model fallback, budget awareness, and streaming
 - `email_send`: HTML/text email via SMTP with attachments support
 
-**Activity Settings**:
-- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`)
+**Activity Settings** (`settings:` on an activity):
+- `retry`: Configurable retry with exponential backoff (`max_attempts`, `strategy`, `base_seconds`, `factor`, `max_seconds`). `max_attempts` counts every try, the first included
 - `timeout_seconds`: Activity execution timeout
 - `budget`: A limit of the activity's own (`limit`, `action`); without a limit, makes a `std` activity budgeted (`{}`) or exempts another worker's (`action: continue`)
 - `delay`: Delayed execution for rate limiting (e.g., `"5s"`)
@@ -3899,7 +4033,33 @@ activities:
   checker. Activity timeouts (`timeout_seconds`) and signal waits with a
   timeout still bound their own steps; a signal wait with no timeout lasts
   until its signal arrives or the workflow ends.
+- `max_retries`: How many times an activity that has no `retry` of its own
+  is tried again after it fails retryably; `0` is one try and no more. The
+  delay between tries is the default one (exponential, 2 s doubling, at most
+  300 s). Without it the server's default applies
+  (`KRUXIAFLOW_QUEUE_DEFAULT_MAX_RETRIES`, 3: four tries in all).
 - `budget`: Workflow-level cost limit (`limit`, `action`)
+- `success`: The activities whose completion makes the workflow a success:
+  `all_of` (every one of them), `any_of` (at least one), or both. Without
+  it, a workflow has succeeded when no activity failed, and the first
+  failure fails it. See [How a Workflow Ends](#how-a-workflow-ends)
+
+**Unknown keys are refused.** A definition has the keys `name`, `activities`
+and `settings`. An activity has `key`, `worker`, `activity_name`,
+`parameters`, `outputs`, `depends_on`, `dependency_of`, `settings`,
+`iteration_scoped`, `iteration_limit` and `streaming`; its settings are those
+above with `cache`, `cache_ttl`, `iteration_limit` and `wait_for_signal`. A
+key that is not one of these, or a key that `retry`, `budget`,
+`wait_for_signal`, an entry of `depends_on` or an output doesn't have, fails
+the deployment with a 422 that names the key and the keys that exist. A
+misspelt `depends_on`, `timeout` written for `timeout_seconds`, `max_retries`
+on an activity or a `description` would otherwise be dropped and the
+definition accepted. Only an activity's `parameters` are left to the
+activity. `streaming` is set on the activity and is refused under its
+`settings`, where the orchestrator would overwrite it. The check is made on
+the source of a definition as it is deployed
+(`WorkflowDefinition::from_yaml` / `from_json`), not when a stored
+definition is read, so stored definitions stay readable.
 
 **Iterative Workflows (Loops)**:
 - Loop detection via back-edges in dependency graph
