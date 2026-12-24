@@ -173,6 +173,123 @@ or the py-std services fail to start.
 
 ## Results
 
+### 2026-12-23 (0.16.0 against Temporal 1.33.0, with 0.12.6 as control)
+
+The current release (it has the 0.15 rules for how a workflow ends and the
+crash-safety fixes of 0.15.2) against current Temporal, with 0.12.6 rerun
+beside them to tie this session to the 2026-11-23 one. The published
+`kruxia/kruxiaflow:0.16.0` and `kruxia/kruxiaflow:0.12.6` images with default
+settings, Temporal server 1.33.0 (was 1.32.2) with the same stack otherwise,
+except that the runner image now has Python SDK 1.36.1 (was 1.35.0);
+PostgreSQL 18 for all. The same scripts as that session: each platform alone,
+four alternating rounds (Temporal, 0.16.0, 0.12.6), a fresh stack per round
+with a discarded warm-up and three measured passes. No other containers were
+up. The load average was 0.9-3.2 at the start of ten rounds and 9-11 at the
+start of two (0.16.0's third and Temporal's fourth), from other activity on
+the host.
+
+**One 0.16.0 pass failed, so its figures are from eleven passes, not
+twelve.** In 0.16.0's third round, one workflow submission of the
+High-Concurrency-3 scenario got HTTP 500 (`pool timed out while waiting for
+an open connection`), and the harness drops a pass on the first such error.
+This is issue #68, not a slow pass: see "The connection pool" below. Every
+workflow completed in the other 35 passes (4,950 on 0.16.0, 5,400 each on
+0.12.6 and Temporal). Neither Kruxia Flow server logged a warning apart from
+that error; Temporal's logged 0-9 transient errors per round.
+
+That round was itself a rerun. The shell driving the session was stopped
+during the first attempt's idle-latency test, after its three measured passes
+had completed, and the round was started again on a fresh stack. The first
+attempt is not in the figures; with its three passes in place of the rerun's
+two, 0.16.0's medians are 170.1, 99.7 and 372.0 wf/s.
+
+Standard suite: median of the measured passes, with the range of throughput
+(wf/s) and latency in ms:
+
+| Scenario           | Metric     | Kruxia Flow 0.16.0  | Kruxia Flow 0.12.6  | Temporal 1.33.0     | 0.16.0 vs Temporal |
+|--------------------|------------|---------------------|---------------------|---------------------|--------------------|
+| Sequential-5       | Throughput | 170.9 (168.7-171.9) | 170.8 (164.6-172.5) | 35.2 (34.9-36.7)    | 4.9x               |
+| Sequential-5       | P50        | 55                  | 56                  | 298                 | 5.4x lower         |
+| Sequential-5       | P95        | 68                  | 69                  | 310                 | 4.6x lower         |
+| Parallel-10        | Throughput | 102.6 (98.4-112.1)  | 99.0 (89.0-109.9)   | 34.7 (31.4-37.3)    | 3.0x               |
+| Parallel-10        | P50        | 108                 | 108                 | 252                 | 2.3x lower         |
+| Parallel-10        | P95        | 121                 | 124                 | 310                 | 2.6x lower         |
+| High-Concurrency-3 | Throughput | 362.3 (314.9-402.4) | 368.4 (312.6-388.9) | 133.8 (115.6-139.5) | 2.7x               |
+| High-Concurrency-3 | P50        | 223                 | 227                 | 526                 | 2.4x lower         |
+| High-Concurrency-3 | P95        | 461                 | 432                 | 1566                | 3.4x lower         |
+| High-Concurrency-3 | P99        | 564                 | 528                 | 1822                | 3.2x lower         |
+
+One workflow at a time on an otherwise idle system, after a random 4-8 s idle
+gap (30 one-activity and 10 five-activity workflows per round; mean
+end-to-end latency in ms as the client sees it, one figure per round):
+
+| Workflow     | Kruxia Flow 0.16.0     | Kruxia Flow 0.12.6     | Temporal 1.33.0        |
+|--------------|------------------------|------------------------|------------------------|
+| 1 activity   | 20.1, 19.1, 18.7, 22.2 | 21.3, 18.7, 15.9, 19.3 | 34.3, 33.5, 34.6, 34.9 |
+| 5 activities | 34.5, 31.3, 32.1, 30.2 | 34.6, 34.2, 33.0, 36.5 | 62.5, 61.9, 65.1, 59.3 |
+
+Reading these:
+
+- **0.16.0 performs as 0.12.6 does.** Throughput differs by 0%, +4% and -2%
+  on the three scenarios, each well inside the pass-to-pass range of both,
+  and the median latencies match. The High-Concurrency-3 tail is 7% higher on
+  0.16.0 here (P95 461 against 432 ms), but not in the 18 further passes per
+  release described under "The connection pool" (439 against 445 ms, and
+  367.6 against 370.0 wf/s). The releases between them cost nothing
+  measurable on this suite.
+- **The orchestrator's mean reaction time at 100 concurrent workflows was
+  3.0-3.1 ms per round** on 0.16.0 (three rounds; the failed round has no
+  figure) against 2.9-3.2 ms on 0.12.6; at 10 concurrent, 2.0-2.1 against
+  2.0-2.2 ms.
+- **Against Temporal 1.33.0, 4.9x, 3.0x and 2.7x the throughput**
+  (2026-11-23: 4.8x, 2.9x and 3.2x against 1.32.2), and lower latency at
+  every percentile.
+- **Temporal gained at 100 concurrent workflows**: 133.8 wf/s against 108.5
+  on 2026-11-23 (118.0 on 2026-11-09), with P95 at 1566 ms against 2246 and
+  P99 at 1822 against 2459. Its other two scenarios are unchanged in
+  throughput. The host was a little faster this session (the 0.12.6 control
+  has 2-5% more throughput than on 2026-11-23), which accounts for a small
+  part of it; the rest is the server release, the SDK release, or both, and
+  this session can't separate them.
+- **Idle latency is back at its 2026-11-09 level for both platforms**: the
+  0.12.6 control averaged 18.8 ms for one activity against 25.6 on
+  2026-11-23, and Temporal 34.3 against 40.6. Within this session Kruxia Flow
+  0.16.0 is 1.7x lower than Temporal for one activity and 1.9x for five, as
+  in both earlier sessions.
+
+#### The connection pool
+
+The failed pass is issue #68: `serve` may open 100 pooled connections and one
+more for the announcer, and the benchmark's PostgreSQL accepts 100. The pool
+normally stays far below that on this suite, but it sometimes grows in a
+burst. After the failure the pool held every connection the server allows,
+and the session script's own `psql` calls were refused for the rest of the
+round (about four minutes).
+
+To see how close ordinary passes come, six more fresh stacks per release ran
+a warm-up and three passes each, alternating, with the number of connections
+the database held read after each pass (the pool keeps what it opened, so
+this is the most it had needed). Highest count per stack:
+
+| Release | Connections held, six stacks |
+|---------|------------------------------|
+| 0.16.0  | 31, 92, 66, 41, 31, 29       |
+| 0.12.6  | 30, 40, 36, 35, 37, 38       |
+
+- **About 30 connections is the usual need, on both releases.**
+- **0.16.0 burst to 66 and to 92 in two of six stacks**, and to the limit in
+  the failed round; 0.12.6's highest was 40. Neither burst showed in its
+  pass's throughput or latency, and every workflow of these 36 passes
+  completed.
+- **This doesn't establish that 0.16.0 bursts more than 0.12.6.** It is three
+  stacks of seven against none of six, with the host's load uneven (the load
+  average was 2-10 during these runs), and no cause was looked for. It is a
+  reason to measure it properly, and to give the benchmark's PostgreSQL room
+  (`max_connections`) or the pool a lower maximum, as #68 proposes.
+
+Raw results are in `results/2026-12-23-v0.16.0-temporal-1.33/` (not in
+version control).
+
 ### 2026-11-23 (0.12.6 against Temporal 1.32.2, with 0.11.0 as control)
 
 The release that takes commit notifications out of the writing transactions
