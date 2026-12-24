@@ -270,6 +270,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_reply_cut_off_at_max_tokens_reports_max_tokens() {
+        let mock_server = MockServer::start().await;
+
+        // What Ollama returns when the reply reaches num_predict
+        let mock_response = json!({
+            "model": "llama2",
+            "created_at": "2023-08-04T19:22:45.499127Z",
+            "response": "Once upon a time, in a",
+            "done": true,
+            "done_reason": "length",
+            "prompt_eval_count": 10,
+            "eval_count": 7
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mock_response))
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+
+        let request = PromptRequest {
+            model: "llama2".to_string(),
+            prompt: "Tell me a story".to_string(),
+            system_prompt: None,
+            max_tokens: Some(7),
+            temperature: None,
+            top_p: None,
+            stop_sequences: None,
+        };
+
+        let response = provider.prompt(&request).await.unwrap();
+
+        assert_eq!(response.content, "Once upon a time, in a");
+        assert!(matches!(response.finish_reason, FinishReason::MaxTokens));
+    }
+
+    #[tokio::test]
     async fn test_complete_with_system_prompt() {
         let mock_server = MockServer::start().await;
 

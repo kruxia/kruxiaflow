@@ -502,7 +502,8 @@ resources:
 
 When a reply stops at `max_tokens` (Ollama's `num_predict`), the step's
 `result.finish_reason` is `MaxTokens`, as it is for the cloud providers. A
-workflow can stop or retry on it:
+step that needs the whole reply can say so in its dependency; it is then
+skipped when the reply was cut off:
 
 ```yaml
 depends_on:
