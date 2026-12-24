@@ -13,7 +13,8 @@ edge: >
 functions:
   - "fan-out to four branches, one with settings.retry"
   - a join with no conditions waits while a branch is retried, and runs once with the retried branch's successful output
-  - a branch that exhausts its retries fails, the join is skipped, the other branches still complete, and the workflow fails
+  - a branch that exhausts its retries fails, and the workflow fails at that moment
+  - the join, which had not started, is skipped; the branches that had already completed stay completed
 runs:
   - name: yellow takes on the second impression
     input: { yellow_takes: 2 }

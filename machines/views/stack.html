@@ -1048,6 +1048,17 @@ function pinout(m) {
   return svg + `<div class="scroll section"><table class="ds"><thead><tr><th>Pin</th><th>Name</th><th>Type</th><th>Function</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
+function successText(m) {
+  const s = m.success;
+  const list = keys => keys.map(k => `<code>${esc(k)}</code>`).join(", ");
+  if (!s) return `No step fails. The workflow sets no <code>settings.success</code>, so the first step to fail for good fails the workflow, and nothing more is scheduled.`;
+  const parts = [];
+  if (s.all_of && s.all_of.length) parts.push(`${s.all_of.length > 1 ? "every one of " : ""}${list(s.all_of)} completes`);
+  if (s.any_of && s.any_of.length) parts.push(`${s.any_of.length > 1 ? "at least one of " : ""}${list(s.any_of)} completes`);
+  const text = parts.join(", and ");
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)} (<code>settings.success</code>). A step that fails doesn't fail the workflow while that can still happen; the workflow fails at the moment it can't.`;
+}
+
 function ratingsTable(m) {
   const rs = m.ratings || [];
   if (!rs.length) return `<p>The workflow sets no limits of its own.</p>`;
@@ -1089,6 +1100,7 @@ function datasheetSheet(m) {
       <div class="part">${esc(c.kind)} machine${c.trap ? ` · trap ${esc(issueText(trapIssues(c.trap), " "))}` : ""}<br>Kruxia Flow machine shop</div></div>
     <div class="field"><h2>Features</h2><ul class="functions">${c.functions.map(f => `<li>${esc(f)}</li>`).join("")}</ul></div>
     <div class="field"><h2>Pinout</h2>${pinout(m)}</div>
+    <div class="field"><h2>Success</h2><p>${successText(m)}</p></div>
     <div class="field"><h2>Absolute maximum ratings</h2>${ratingsTable(m)}</div>
     <div class="field"><h2>Characteristics</h2>${characteristics(m)}</div>
     <div class="field"><h2>Timing diagram</h2>
@@ -1107,7 +1119,7 @@ function legendSymbol(el) {
 function legendCard() {
   const rows = [
     [{ type: "contact", step: "dial", state: "completed" }, "Contact", "A <code>depends_on</code> entry with no conditions. Closed once that step has completed. Contacts in series must all close, so a fan-in is an AND."],
-    [{ type: "contact", step: "lever", state: "finished" }, "Finished contact", "A <code>depends_on</code> entry with conditions. Closed once that step has finished: completed, failed or skipped. The step waits for every entry to finish before it decides."],
+    [{ type: "contact", step: "lever", state: "finished" }, "Finished contact", "A <code>depends_on</code> entry with conditions. Closed once that step has finished: completed, failed or skipped. The step waits for every entry to finish before it decides. An entry applies only when its step completed, unless one of its conditions reads that step's <code>status</code>: without one, its branch starts with a completed contact, or, for an entry on its own, the contact is a completed one."],
     [{ type: "condition", step: "lever", expr: "lever.echo.track == 'left'" }, "Condition", "A condition on a <code>depends_on</code> entry, labelled with its expression. Several on one entry are in series (AND)."],
     [{ type: "parallel", branches: [[{ type: "condition", step: "a", expr: "a.ok" }], [{ type: "condition", step: "b", expr: "b.ok" }]] }, "Branches in parallel", "Entries with conditions: the engine runs the step when any of them applies, so their conditions are in parallel (OR)."],
     [{ type: "shunt" }, "Shunt", "Beside an unconditional <code>depends_on</code> entry, the conditions on the others don't gate the step. The shunt shows that the OR is always closed."],

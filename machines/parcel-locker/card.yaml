@@ -1,3 +1,13 @@
+# First built as a trap for #29 and #37, both since fixed. Its trap label is
+# off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): Before #37's fix, the locker's {{SIGNAL.code}} is
+# undefined when the locker becomes ready, so it never waits. On main that
+# template error lands on deliver, which is marked failed although it ran
+# (#19); the locker is skipped without waiting, the rest stay not_scheduled,
+# and the workflow stays running. Before #29's fix, a collected parcel fails
+# the locker as soon as it's signaled.
 name: Parcel locker
 kind: compound
 picture: >
@@ -16,15 +26,6 @@ functions:
   - "a step whose condition picks the skip ({{<step>.status == 'skipped'}}) runs"
   - a join of two exclusive paths, with a status condition on each, runs once after whichever ran
   - a signal that arrives after the wait has timed out is refused
-trap:
-  issues: [29, 37]
-  broken_looks_like: >
-    Before #37's fix, the locker's {{SIGNAL.code}} is undefined when the
-    locker becomes ready, so it never waits. On main that template error
-    lands on deliver, which is marked failed although it ran (#19); the
-    locker is skipped without waiting, the rest stay not_scheduled, and the
-    workflow stays running. Before #29's fix, a collected parcel fails the
-    locker as soon as it's signaled.
 runs:
   - name: the customer collects it
     input: { parcel: boots }

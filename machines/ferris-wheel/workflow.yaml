@@ -5,7 +5,7 @@
 # sort the other way round (alight, go_round, step_in). The loop must start
 # at step_in, the first step written, whatever the keys are: its dependency
 # on alight is the back-edge. Don't rename the steps into alphabetical
-# order; that would hide the bug this machine traps.
+# order; that would hide the bug this machine was built to show (#26).
 name: machine_ferris_wheel
 
 activities:

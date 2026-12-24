@@ -3,7 +3,8 @@
 #
 # Nothing else in this workflow finishes after the branch train is skipped.
 # Keep it that way: any later completion makes the engine check readiness
-# again, which would schedule the lamp and hide the bug this machine traps.
+# again, which would schedule the lamp and hide the bug this machine was
+# built to show (#25).
 name: machine_level_crossing
 
 activities:

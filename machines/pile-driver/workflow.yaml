@@ -11,7 +11,8 @@
 # the first round and miss the rest.
 #
 # The keys sort with crane first, so even the alphabetical back-edge search
-# (#26) finds drop -> lift. Keep it that way, so this machine traps one bug.
+# (#26) finds drop -> lift. Keep it that way, so this machine shows one bug
+# (#40).
 name: machine_pile_driver
 
 activities:

@@ -5,19 +5,26 @@
 # The price list puts the record's price in the engine's model catalog
 # (`llm_models`, on the test's own database), since a budget is checked only
 # against a price the catalog knows. The request is an llm_prompt whose
-# cheapest estimate then passes the workflow's budget, so the orchestrator refuses it before it is scheduled and no model
-# is called. The house tune is the request's only dependent: a sibling that
-# is skipped would make the orchestrator look at the workflow again, and
-# schedule the house tune by accident.
+# cheapest estimate then passes the workflow's budget, so the orchestrator
+# refuses it before it is scheduled and no model is called. The house tune
+# is the request's only dependent: a sibling that is skipped would make the
+# orchestrator look at the workflow again, and schedule the house tune by
+# accident.
 #
-# The night still ends failed: the request did not play. Whether a handled
-# failure can end a workflow completed is a separate question (#83).
+# settings.success says what the night needs: something played, the request
+# or the house tune. So the refused request does not fail the workflow, the
+# house tune runs, and the night ends completed with the request marked
+# failed. Without the setting the refusal would fail the workflow at once
+# and the house tune could never play, so the engine refuses the definition
+# (docs/architecture.md, "How a Workflow Ends").
 name: machine_jukebox
 
 settings:
   budget:
     limit: 0.000001
     action: abort
+  success:
+    any_of: [request, house_tune]
 
 activities:
   - key: price_list

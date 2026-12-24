@@ -29,8 +29,14 @@
     {
       "id": "skipped", "name": "Skipped", "kind": "kruxia", "pages": ["floor", "stack"],
       "match": ["skipped"],
-      "means": "A step none of whose dependencies apply is skipped, not failed. A skip carries on to the steps that need it, unless their own conditions say otherwise.",
-      "docs": [["Cascade behavior", "docs/architecture.md#cascade-behavior"], ["Common pitfalls", "docs/conditional-branching.md#common-pitfalls"]]
+      "means": "A step none of whose dependencies apply is skipped, not failed. A skip carries on to the steps that need it, unless their own conditions say otherwise. A step that had not started when its workflow failed is skipped too.",
+      "docs": [["Cascade behavior", "docs/architecture.md#cascade-behavior"], ["Common pitfalls", "docs/conditional-branching.md#common-pitfalls"], ["How a workflow ends", "docs/architecture.md#how-a-workflow-ends"]]
+    },
+    {
+      "id": "success", "name": "Success", "kind": "kruxia", "pages": ["floor", "stack"],
+      "match": ["settings.success", "success"],
+      "means": "What a workflow needs in order to succeed. Without settings.success, no step may fail: the first step to fail for good fails the workflow. With it, the steps it names must complete (all_of, any_of), and a step that fails doesn't fail the workflow while they still can. A workflow fails at the moment its success is out of reach, and nothing runs after that.",
+      "docs": [["How a workflow ends", "docs/architecture.md#how-a-workflow-ends"], ["Routing on a failure or a skip", "docs/conditional-branching.md#routing-on-a-failure-or-a-skip"], ["How a machine ends", "shop:machines/README.md#how-a-machine-ends"]]
     },
     {
       "id": "loop", "name": "Loop and rounds", "kind": "kruxia", "pages": ["floor", "stack"],

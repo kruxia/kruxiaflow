@@ -1,3 +1,11 @@
+# First built as a trap for #18, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The valve runs again after each of its own runs,
+# without a new stroke, until the default cap of 100 rounds, and the piston
+# strokes on the valve's stale output. The workflow completes, with the
+# valve run 100 times and the last stroke numbered 2.
 name: Water pump
 kind: compound
 picture: >
@@ -11,13 +19,6 @@ functions:
   - a two-step loop, the piston (head) and the valve (tail)
   - iteration_limit ends the loop
   - a loop step's parameters read the other step's latest output
-trap:
-  issue: 18
-  broken_looks_like: >
-    The valve runs again after each of its own runs, without a new stroke,
-    until the default cap of 100 rounds, and the piston strokes on the
-    valve's stale output. The workflow completes, with the valve run 100
-    times and the last stroke numbered 2.
 runs:
   - name: three strokes
     timeout_seconds: 10

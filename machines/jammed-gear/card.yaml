@@ -1,3 +1,11 @@
+# First built as a trap for #19, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The gear's template error is raised while the
+# motor's completion is processed. That event is retried and dropped, the
+# motor is marked failed although it succeeded, the gear never runs or
+# fails, and the workflow stays running.
 name: Jammed gear
 kind: simple
 picture: >
@@ -10,14 +18,8 @@ edge: >
   never produced. The report step fails, and so does the run, instead of
   sending a blank, and the step that already ran stays done.
 functions:
-  - a template that can't be resolved fails the step it belongs to, and the workflow fails
-trap:
-  issue: 19
-  broken_looks_like: >
-    The gear's template error is raised while the motor's completion is
-    processed. That event is retried and dropped, the motor is marked failed
-    although it succeeded, the gear never runs or fails, and the workflow
-    stays running.
+  - a template that can't be resolved fails the step it belongs to, and the workflow fails at that moment
+  - a step that had not started when the workflow failed is skipped
 runs:
   - name: the gear jams
     timeout_seconds: 10

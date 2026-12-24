@@ -341,6 +341,17 @@ function issueLinks(ns) {
 const RESULT_TEXT = { works: "Works", broken: "Broken", known_broken: "Known broken", fixed: "Fixed" };
 const RESULT_RANK = { broken: 3, known_broken: 2, fixed: 1, works: 0 };
 
+function successText(m) {
+  const s = m.success;
+  const list = keys => keys.map(k => `<code>${esc(k)}</code>`).join(", ");
+  if (!s) return `No step fails. The workflow sets no <code>settings.success</code>, so the first step to fail for good fails the workflow, and nothing more is scheduled.`;
+  const parts = [];
+  if (s.all_of && s.all_of.length) parts.push(`${s.all_of.length > 1 ? "every one of " : ""}${list(s.all_of)} completes`);
+  if (s.any_of && s.any_of.length) parts.push(`${s.any_of.length > 1 ? "at least one of " : ""}${list(s.any_of)} completes`);
+  const text = parts.join(", and ");
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)} (<code>settings.success</code>). A step that fails doesn't fail the workflow while that can still happen; the workflow fails at the moment it can't.`;
+}
+
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -706,6 +717,7 @@ function bay(m) {
       <p class="story">${esc(c.picture)}</p>
       ${c.trap ? `<p class="story"><b>When the bug is there:</b> ${esc(c.trap.broken_looks_like)}</p>` : ""}
       <ul class="functions">${c.functions.map(f => `<li>${esc(f)}</li>`).join("")}</ul>
+      <p class="story"><b>Success:</b> ${successText(m)}</p>
       ${matrix}
     </details>
     <details data-part="source"><summary>Workflow source: machines/${esc(m.dir)}/workflow.yaml</summary>

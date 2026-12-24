@@ -10,7 +10,7 @@ Questions that come up about the machine shop, with short answers. For how it wo
 - [Is it cross-platform?](#is-it-cross-platform)
 - [Why does the Stack look like a classic Mac?](#why-does-the-stack-look-like-a-classic-mac)
 - [Does it use Python?](#does-it-use-python)
-- [What does it show on 0.12.6?](#what-does-it-show-on-0126)
+- [What does it show on 0.15.1?](#what-does-it-show-on-0151)
 - [What's next?](#whats-next)
 - [How can I help?](#how-can-i-help)
 
@@ -78,7 +78,9 @@ A machine is a directory in `machines/` with two files. A compound machine is th
 
 The full card format, signals, and state kept across attempts are in [README.md](README.md#a-machine).
 
-**To turn a bug into a trap,** add `trap:` with the issue number to the card of a machine that shows it. Its runs come out "known broken" until the fix lands, then "fixed". Take the label off in the branch that fixes it.
+**A run with a failure in it** follows the engine's rules for how a workflow ends: the workflow fails when its first step fails for good, the steps that had not started are `skipped`, and nothing runs after that. A step conditioned on a failure needs `settings.success`, and its run ends `completed`. See [How a machine ends](README.md#how-a-machine-ends).
+
+**To turn a bug into a trap,** add `trap:` with the issue number to the card of a machine that shows it. Its runs come out "known broken" until the fix lands, then "fixed". Take the label off in the branch that fixes it. No machine carries the label on 0.15.1: every bug a machine was built for is fixed.
 
 ## Why is it a workspace crate, not in `contrib/`?
 
@@ -109,18 +111,19 @@ It's a style: a homage to HyperCard, and any browser renders it.
 
 No. Every step of every machine runs on the Rust std worker: 106 steps are `echo` and 7 are `postgres_query`. There's no Python file or Python project in `machines/`. A machine that ran steps on the Python worker would bring Python in; none does today, though machines that run code are one of the directions in [What's next?](#whats-next).
 
-## What does it show on 0.12.6?
+## What does it show on 0.15.1?
 
-Every run does what its card says. With the plug pulled, the open crash fixes close the last gaps. These are the pages in `views/rendered/`, from 2026-11-24:
+Every run does what its card says, in both modes: 48 runs of 25 machines. With the plug pulled, one twin hung. These are the pages in `views/rendered/`, from 2026-12-24 (UTC):
 
-| Tree                                 | Works | Fixed | Twins identical, bench | Twins identical, shop |
-|--------------------------------------|-------|-------|------------------------|-----------------------|
-| `main` at v0.12.6                    | 14    | 33    | 44 of 47               | 47 of 47              |
-| `mecha` (`main` with the open fixes) | 14    | 33    | 47 of 47               | 47 of 47              |
+| Tree              | Mode  | Works    | Twins identical | Twins hung | Twins missed |
+|-------------------|-------|----------|-----------------|------------|--------------|
+| `main` at v0.15.1 | bench | 48 of 48 | 46 of 48        | 1          | 1            |
+| `main` at v0.15.1 | shop  | 48 of 48 | 48 of 48        | 0          | 0            |
 
-- **Fixed** means a trap, a machine that reproduces a filed bug, now does what its card says.
-- **Two twins hung on `main`:** `level-crossing` ("no train coming") and `prism-and-funnel` ("white light"). Their steps stayed pending after the restart. #59 and #60 fix that kind of loss, and neither hung with them merged.
-- **The third** (`vending-machine`) had its plug pulled after the workflow had already finished, so its twin tested nothing. It's not a failure.
+- **No run is a trap now.** The nineteen machines built as traps do what their cards say, and their labels are off, so a run that goes wrong fails the test.
+- **The twin that hung** is `pipe-organ` ("every key at once"), with the plug pulled after event 8 of 30. Five pipes stayed pending after the restart and the chord never ran: their queue rows say `completed`, but no `ActivityCompleted` event was written for them, so the orchestrator never heard. That is #55, a worker's report recorded without its event, which #59 fixes. The shop hasn't been run with #59 merged since 0.12.6, when no twin hung with it.
+- **The twin that was missed** (`drawbridge`, "keeper gives no height") had its plug pulled after the workflow had already finished, so it tested nothing. It's not a failure.
+- **Three machines changed with 0.15.0's rules for how a workflow ends.** The dead man's switch, the jukebox and the pull-start mower each have a step that runs when another fails. They now say in `settings.success` what their success is, and end `completed` on that branch. See [How a machine ends](README.md#how-a-machine-ends).
 
 ## What's next?
 

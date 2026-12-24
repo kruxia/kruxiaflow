@@ -1,3 +1,13 @@
+# First built as a trap for #29 and #37, both since fixed. Its trap label is
+# off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): Before #37's fix, the keys' {{SIGNAL.name}} is
+# undefined when they become ready, so neither waits. On main that template
+# error lands on arrive, which is marked failed although it ran (#19); both
+# keys and the log are skipped, the door stays not_scheduled, and the
+# workflow stays running. Before #29's fix, each key fails as soon as it's
+# turned.
 name: Bank vault
 kind: compound
 picture: >
@@ -13,15 +23,7 @@ functions:
   - "two wait_for_signal steps in parallel branches, waiting at once for the same event_name"
   - a signal ends only the wait of the step it names, whichever is signaled first
   - a join of two waiting branches and a plain one waits for all three and runs once
-  - "on_timeout: fail in one branch, while the other was signaled: the join is skipped and the workflow fails"
-trap:
-  issues: [29, 37]
-  broken_looks_like: >
-    Before #37's fix, the keys' {{SIGNAL.name}} is undefined when they
-    become ready, so neither waits. On main that template error lands on
-    arrive, which is marked failed although it ran (#19); both keys and the
-    log are skipped, the door stays not_scheduled, and the workflow stays
-    running. Before #29's fix, each key fails as soon as it's turned.
+  - "on_timeout: fail in one branch, while the other was signaled: the workflow fails at that moment, and the join, which had not started, is skipped"
 runs:
   - name: manager first, then teller
     input: { vault: Vault A }

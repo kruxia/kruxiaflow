@@ -9,7 +9,7 @@
 # sieve finishes, on the grindstones' flour from the batch before.
 #
 # The keys sort with grain first, so even the alphabetical back-edge search
-# (#26) finds sack -> hopper. Keep it that way, so this machine traps #28
+# (#26) finds sack -> hopper. Keep it that way, so this machine shows #28
 # alone.
 name: machine_twin_grindstone_mill
 

@@ -1,3 +1,14 @@
+# First built as a trap for #27, #29, #32 and #37, all since fixed. Its trap
+# label is off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The alarm's templates read {{ACTIVITY.iteration}},
+# never set before #32's fix, and {{SIGNAL.off}}, undefined before #37's
+# fix. On main those template errors land on bedtime, which is marked failed
+# although it ran (#19), the alarm never rings, and the workflow stays
+# running. Before #29's fix a signaled round fails, and a wait in a loop
+# can't take a second round's signal or timeout. Before #27's fix, quiet is
+# skipped for good after the first ring doesn't exit the loop.
 name: Snooze alarm
 kind: compound
 picture: >
@@ -13,16 +24,6 @@ functions:
   - "on_timeout: continue in every round of a loop: each round's wait times out on its own"
   - each round takes its own signal; between rounds a signal finds no wait
   - the loop's exit step runs once, after the round that exits
-trap:
-  issues: [27, 29, 32, 37]
-  broken_looks_like: >
-    The alarm's templates read {{ACTIVITY.iteration}}, never set before
-    #32's fix, and {{SIGNAL.off}}, undefined before #37's fix. On main
-    those template errors land on bedtime, which is marked failed although
-    it ran (#19), the alarm never rings, and the workflow stays running.
-    Before #29's fix a signaled round fails, and a wait in a loop can't
-    take a second round's signal or timeout. Before #27's fix, quiet is
-    skipped for good after the first ring doesn't exit the loop.
 runs:
   - name: nobody switches it off
     timeout_seconds: 15

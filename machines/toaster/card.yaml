@@ -1,3 +1,13 @@
+# First built as a trap for #29 and #37, both since fixed. Its trap label is
+# off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): Before #37's fix, the toast's {{SIGNAL.*}} templates
+# are undefined when it becomes ready, so it never waits. On main that
+# template error lands on load, which is marked failed although it ran
+# (#19); the toast is skipped without waiting or timing out, butter stays
+# not_scheduled, and the workflow stays running. Before #29's fix, a toast
+# popped by hand fails as soon as it's signaled.
 name: Toaster
 kind: simple
 picture: >
@@ -13,15 +23,6 @@ edge: >
 functions:
   - "on_timeout: continue: the step runs with {{SIGNAL}} null, and the step after it reads its output"
   - a signal that arrives after the wait has timed out and continued is refused, and doesn't run the step again
-trap:
-  issues: [29, 37]
-  broken_looks_like: >
-    Before #37's fix, the toast's {{SIGNAL.*}} templates are undefined when
-    it becomes ready, so it never waits. On main that template error lands
-    on load, which is marked failed although it ran (#19); the toast is
-    skipped without waiting or timing out, butter stays not_scheduled, and
-    the workflow stays running. Before #29's fix, a toast popped by hand
-    fails as soon as it's signaled.
 runs:
   - name: popped by hand, dark
     input: { bread: rye }

@@ -1,3 +1,14 @@
+# First built as a trap for #29 and #37, both since fixed. Its trap label is
+# off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): Before #37's fix the bridge never waits: its
+# {{SIGNAL.*}} template is undefined when the step becomes ready, so no
+# signal can reach it. On main that template error lands on boat_arrives,
+# which is marked failed (#19); the bridge is skipped and the workflow stays
+# running. Before #29's fix, a bridge that does wait fails as soon as the
+# keeper signals ("Subscription already exists"). Either way the boat never
+# passes.
 name: Drawbridge
 kind: compound
 picture: >
@@ -15,15 +26,6 @@ functions:
   - "on_timeout: continue, when nobody signals"
   - the coalesce filter, so a template renders when SIGNAL is null
   - a later step reads the resumed step's output
-trap:
-  issues: [29, 37]
-  broken_looks_like: >
-    Before #37's fix the bridge never waits: its {{SIGNAL.*}} template is
-    undefined when the step becomes ready, so no signal can reach it. On main
-    that template error lands on boat_arrives, which is marked failed (#19);
-    the bridge is skipped and the workflow stays running. Before #29's fix, a
-    bridge that does wait fails as soon as the keeper signals ("Subscription
-    already exists"). Either way the boat never passes.
 runs:
   - name: keeper raises it 6 metres
     input: { boat: Marigold }

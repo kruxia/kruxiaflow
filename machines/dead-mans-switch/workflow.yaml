@@ -1,12 +1,23 @@
 # Dead man's switch: a train departs, and the driver must press the
 # vigilance pedal within a few seconds to show they're awake. Pressed, the
 # train runs on to the next station. Not pressed, the switch trips: the
-# vigilance step fails, the brakes go on, and the run ends failed.
+# vigilance step fails and the brakes go on. Either way the switch has done
+# its job, so the run ends completed, with vigilance marked failed when it
+# tripped.
 #
 # vigilance waits with on_timeout: fail. next_station depends on it with no
 # condition, so a failed vigilance step skips it; brakes depends on it with
 # a condition on its status, so it runs only when vigilance failed.
+#
+# settings.success says what the run needs: the train at the next station,
+# or the train stopped. Without it the workflow would fail the moment
+# vigilance fails and brakes could never run, so the engine refuses the
+# definition (docs/architecture.md, "How a Workflow Ends").
 name: machine_dead_mans_switch
+
+settings:
+  success:
+    any_of: [next_station, brakes]
 
 activities:
   - key: depart

@@ -11,16 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The machine shop** (`machines/`, the `kruxiaflow-machine-shop` crate): small
   workflows inspired by physical machines, run against a real engine one at a
-  time and all at once, with a scoreboard. Starts with a domino run, a prism
-  and funnel, a railway switch, a level crossing that traps #25, and a
-  drawbridge that traps #29 and #37. Nine more traps: a water pump (#18), a
-  jammed gear (#19), a ferris wheel (#26), a kiln (#27), a twin grindstone
-  mill (#28), a thermostat (#30 and #38), a taxi meter (#32), a revolving
-  door (#38) and a pile driver (#40). Ten more for signal timeouts, retries,
-  wide fan-in and parallel waits: a dead man's switch, a parcel locker, a
-  toaster, a bank vault and a vending machine (#29, #37), a snooze alarm
-  (#27, #29, #32, #37), a pipe organ (#19), a pull-start mower, a printing
-  press and a galley. A run can send signals: the runner waits for the step
+  time and all at once, with a scoreboard. Twenty-five machines, from a domino
+  run, a prism and funnel and a railway switch to a bank vault, a pipe organ
+  and a galley. Nineteen were built as traps for bugs that have since been
+  fixed (#18, #19, #25 to #30, #32, #37, #38, #40 and #79); a trap is reported
+  as known broken until its fix lands, and none carries the label now. The
+  machines follow the rules for how a workflow ends: a run whose step fails
+  ends `failed` with the steps that had not started `skipped`, and the three
+  machines with a step conditioned on a failure (a dead man's switch, a
+  jukebox and a pull-start mower) name their success in `settings.success`
+  and end `completed`. A run can send signals: the runner waits for the step
   to be waiting, then signals it through the public API; an early or late
   signal must be refused, and a later signal to the same step waits for its
   next round. Machines can keep state across retries in the test's own
@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host label (`MACHINE_SHOP_HOST`, or `<os>/<arch>`), in results format
   `machine-shop-results/2`. Every card has an edge reading, and the Shop
   Floor shows the edge readings, footprints, hosts and plug outcomes.
+
 ## [0.15.1] - 2026-12-23
 
 ### Fixed

@@ -1,3 +1,9 @@
+# First built as a trap for #25, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): branch_train is skipped but crossing_lamp is never
+# scheduled, and the workflow stays running.
 name: Level crossing
 kind: compound
 picture: >
@@ -11,11 +17,6 @@ functions:
   - a condition on a dependency, reading its output (the branch is skipped)
   - a condition on a dependency's status ("run this because that was skipped")
   - a step made ready by a skip, with no later event to wake the engine
-trap:
-  issue: 25
-  broken_looks_like: >
-    branch_train is skipped but crossing_lamp is never scheduled, and the
-    workflow stays running.
 runs:
   - name: no train coming
     timeout_seconds: 10

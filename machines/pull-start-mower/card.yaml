@@ -4,16 +4,19 @@ picture: >
   Prime the carburettor, then pull the cord until the engine catches. On a
   good day it catches on the first pull; on a cold one, the third. A flooded
   engine doesn't catch in three pulls, so nobody mows and the mechanic is
-  called, told it took three pulls.
+  called, told it took three pulls. Either way the job is dealt with: the
+  lawn is mowed, or the mower is on its way to being repaired.
 edge: >
   A backup generator's controller tries to start the engine up to three
   times, pausing between tries, and calls for service if it never starts.
-  The try count is kept in PostgreSQL, so each try sees the ones before it.
+  The run succeeds when the generator runs or service is called. The try
+  count is kept in PostgreSQL, so each try sees the ones before it.
 functions:
   - "settings.retry: a step that fails is run again, up to max_attempts in all, after a fixed backoff"
   - a step that fails and then succeeds within its retries completes once, with the successful attempt's output
-  - a step that exhausts its retries fails, and so does the workflow
-  - a step after it with no condition is skipped; one whose condition picks the failure runs
+  - "settings.success with any_of: a step that exhausts its retries fails, and the workflow carries on because its success is still in reach"
+  - a step after it with no condition is skipped; one whose condition picks the failure runs, as the other way to succeed
+  - a workflow that completes with a failed step, which stays failed
   - "postgres_query on the test's own database, through {{SECRET.shop_db_url}}"
 runs:
   - name: catches on the first pull
@@ -54,7 +57,7 @@ runs:
     input: { catches_on: 9 }
     timeout_seconds: 15
     expect:
-      status: failed
+      status: completed
       steps:
         prime: { status: completed, runs: 1 }
         pull_cord: { status: failed, runs: 0 }

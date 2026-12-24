@@ -2,7 +2,9 @@
 # their impressions in parallel, and the press puts the page together once
 # all four are down. The yellow plate smudges until the impression the
 # input names; it may be printed three times in all (retry.max_attempts: 3).
-# If yellow never takes, there's no page.
+# If yellow never takes, there's no page: the workflow fails when yellow's
+# last impression does, and press, which had not started, is skipped. The
+# other three plates printed long before, and stay completed.
 #
 # The yellow plate is a postgres_query on the test's own database that
 # counts its impressions in a sequence ink creates for this run, and fails

@@ -1,3 +1,12 @@
+# First built as a trap for #38, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): A loop step's back-edge, its dependency on itself,
+# counts before the step has ever run. Behind the locked gate the door turns
+# three times anyway and the lobby fills. Behind the unstaffed desk, which
+# is skipped, the bell waits for itself to finish, stays not_scheduled, and
+# the workflow stays running until the run times out.
 name: Revolving door
 kind: compound
 picture: >
@@ -15,14 +24,6 @@ functions:
   - a self-loop whose way in is a condition on the previous step's output, skipped when it's false
   - a self-loop behind a skipped step, skipped with it
   - a self-loop ended by iteration_limit, its parameters reading its own last output
-trap:
-  issue: 38
-  broken_looks_like: >
-    A loop step's back-edge, its dependency on itself, counts before the
-    step has ever run. Behind the locked gate the door turns three times
-    anyway and the lobby fills. Behind the unstaffed desk, which is skipped,
-    the bell waits for itself to finish, stays not_scheduled, and the
-    workflow stays running until the run times out.
 runs:
   - name: gate locked, desk staffed
     input: { unlock: false, desk_staffed: true }

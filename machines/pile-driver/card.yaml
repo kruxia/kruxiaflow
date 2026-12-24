@@ -1,3 +1,11 @@
+# First built as a trap for #40, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The surveyor measures after the first blow, a pile
+# one blow deep, and never again; the tamper starts while the hammer is
+# still driving, and the foreman signs off after the first tamp. On main #18
+# shows too: drop runs over and over on the first lift.
 name: Pile driver
 kind: compound
 picture: >
@@ -13,13 +21,6 @@ functions:
   - a step after a two-step loop, depending on it with no condition, runs once, after the loop's last round
   - a step after a self-loop, depending on it with no condition, runs once, after the loop's last round
   - iteration_limit ends both loops
-trap:
-  issue: 40
-  broken_looks_like: >
-    The surveyor measures after the first blow, a pile one blow deep, and
-    never again; the tamper starts while the hammer is still driving, and
-    the foreman signs off after the first tamp. On main #18 shows too: drop
-    runs over and over on the first lift.
 runs:
   - name: three blows, two tamps
     timeout_seconds: 10

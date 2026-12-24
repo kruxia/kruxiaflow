@@ -1,3 +1,14 @@
+# First built as a trap for #19, since fixed. Its trap label is off, so its
+# runs are judged like any other run's. The trap covered the run 'no key
+# held'.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): With no key held, all twelve pipes are skipped in
+# one pass that has already looked at the chord, and skipping is a single
+# pass, so the chord is never skipped after them: it stays not_scheduled and
+# the workflow stays running. #19's fix makes skipping repeat until nothing
+# changes (its "skipped activities cascade" change; the issue itself is
+# about template errors).
 name: Pipe organ
 kind: compound
 picture: >
@@ -14,16 +25,6 @@ functions:
   - "wide fan-in: a join of twelve, each dependency with a status condition, waits for every branch to run or be skipped, then runs once"
   - the join reads every branch's output, and sees a skipped branch as skipped
   - when every branch is skipped, the join has no applicable dependency and is skipped
-trap:
-  issue: 19
-  runs: [no key held]
-  broken_looks_like: >
-    With no key held, all twelve pipes are skipped in one pass that has
-    already looked at the chord, and skipping is a single pass, so the
-    chord is never skipped after them: it stays not_scheduled and the
-    workflow stays running. #19's fix makes skipping repeat until nothing
-    changes (its "skipped activities cascade" change; the issue itself is
-    about template errors).
 runs:
   - name: a C major chord
     input: { keys: ["C", "E", "G"] }

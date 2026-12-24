@@ -1,3 +1,12 @@
+# First built as a trap for #26, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The back-edge search starts from the alphabetically
+# first key, alight, so alight's dependency on go_round is taken as the
+# back-edge. On main the validator then rejects the wheel: it finds a cycle
+# from go_round to alight with no exit mechanism, although step_in has an
+# iteration_limit and a condition, so the definition never deploys.
 name: Ferris wheel
 kind: simple
 picture: >
@@ -10,14 +19,6 @@ edge: >
   loading.
 functions:
   - a three-step loop whose back-edge is chosen by the order the steps are written, not by their keys
-trap:
-  issue: 26
-  broken_looks_like: >
-    The back-edge search starts from the alphabetically first key, alight,
-    so alight's dependency on go_round is taken as the back-edge. On main
-    the validator then rejects the wheel: it finds a cycle from go_round to
-    alight with no exit mechanism, although step_in has an iteration_limit
-    and a condition, so the definition never deploys.
 runs:
   - name: three turns
     timeout_seconds: 10

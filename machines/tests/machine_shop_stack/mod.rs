@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use kruxiaflow_core::workflow::template::template_reads;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -241,7 +242,9 @@ pub const DEFAULT_ITERATION_LIMIT: u64 = 100;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum El {
     /// Normally open: closed when `step` is `completed`, or, for a
-    /// dependency with conditions, `finished` (completed, failed or skipped)
+    /// dependency with conditions, `finished` (completed, failed or
+    /// skipped). A dependency with conditions that don't read the step's
+    /// status has a `completed` contact too
     Contact {
         step: String,
         state: &'static str,
@@ -329,6 +332,11 @@ pub struct Rung {
 ///   series on a branch of their own. The engine runs the step when any
 ///   entry applies, so those branches are in parallel: an OR. Beside an
 ///   unconditional entry they are moot, so a shunt closes the OR.
+/// - An entry with conditions applies only when its prerequisite completed,
+///   unless one of its conditions reads that prerequisite's `status` (#78).
+///   So a branch whose conditions don't read it starts with a `completed`
+///   contact; an entry on its own, with no branch beside it, has that one
+///   contact in place of the `finished` one.
 /// - A back-edge is a seal-in branch, in parallel with the way in: the
 ///   way in carries a first-round contact, the seal-in branch the
 ///   back-edge's conditions. A loop step's rounds pass through a CTU.
@@ -358,10 +366,6 @@ pub fn ladder(workflow: &Value) -> Vec<Rung> {
                     state: "completed",
                 })
                 .collect();
-            way_in.extend(gated.iter().map(|d| El::Contact {
-                step: d.step.clone(),
-                state: "finished",
-            }));
             let conds = |d: &Dep| -> Vec<El> {
                 d.conditions
                     .iter()
@@ -371,7 +375,37 @@ pub fn ladder(workflow: &Value) -> Vec<Rung> {
                     })
                     .collect()
             };
-            let mut branches: Vec<Vec<El>> = gated.iter().map(|d| conds(d)).collect();
+            // An entry whose conditions don't read its prerequisite's status
+            // applies only when the prerequisite completed (#78)
+            let needs_completed = |d: &Dep| {
+                let status = format!("{}.status", d.step);
+                !d.conditions.iter().any(|c| template_reads(c, &status))
+            };
+            // One gated entry and nothing beside it: finished and completed
+            // in series is completed
+            let alone = gated.len() == 1 && plain.is_empty();
+            way_in.extend(gated.iter().map(|d| El::Contact {
+                step: d.step.clone(),
+                state: if alone && needs_completed(d) {
+                    "completed"
+                } else {
+                    "finished"
+                },
+            }));
+            let mut branches: Vec<Vec<El>> = gated
+                .iter()
+                .map(|d| {
+                    let mut branch = Vec::new();
+                    if !alone && needs_completed(d) {
+                        branch.push(El::Contact {
+                            step: d.step.clone(),
+                            state: "completed",
+                        });
+                    }
+                    branch.extend(conds(d));
+                    branch
+                })
+                .collect();
             if !branches.is_empty() && !plain.is_empty() {
                 branches.push(vec![El::Shunt]);
             }
@@ -545,6 +579,27 @@ pub fn pins(workflow: &Value) -> Vec<Value> {
     pins
 }
 
+/// What the workflow's success is, from `settings.success`: the steps that
+/// must all complete (`all_of`) and those of which one must (`any_of`).
+/// `null` when the workflow doesn't say: it succeeds when no step fails, so
+/// the first step to fail for good fails it.
+pub fn success(workflow: &Value) -> Value {
+    let s = &workflow["settings"]["success"];
+    if !s.is_object() {
+        return Value::Null;
+    }
+    let names = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    json!({ "all_of": names(&s["all_of"]), "any_of": names(&s["any_of"]) })
+}
+
 /// The limits the workflow sets, as absolute maximum ratings: rounds,
 /// signal waits, activity timeouts, attempts, delays and budgets. A loop
 /// step with no `iteration_limit` has the engine's default.
@@ -563,6 +618,14 @@ pub fn ratings(workflow: &Value) -> Vec<Value> {
         out.push(
             json!({ "parameter": "Workflow retries", "symbol": "R(WF)", "value": n, "unit": "" }),
         );
+    }
+    let budget = &w["budget"];
+    if budget.is_object() {
+        out.push(json!({
+            "parameter": "Workflow budget", "symbol": "B(WF)",
+            "value": budget["limit"], "unit": "USD",
+            "note": format!("on overrun: {}", budget["action"].as_str().unwrap_or("")),
+        }));
     }
     for s in &steps {
         let k = &s.key;
@@ -792,14 +855,51 @@ activities:
       - left
       - activity_key: lever
         conditions: ["{{ lever.echo.x }}"]
+  - key: siding
+    activity_name: echo
+    depends_on:
+      - activity_key: lever
+        conditions: ["{{ lever.status == 'failed' }}"]
+  - key: report
+    activity_name: echo
+    depends_on:
+      - activity_key: lever
+        conditions: ["{{ lever.status == 'skipped' }}"]
+      - activity_key: left
+        conditions: ["{{ INPUT.report }}"]
 "#));
-        // One entry: its finished contact, then its conditions, in series
+        // One entry that doesn't read lever's status: lever must have
+        // completed, then its conditions, in series
         assert_eq!(
             rung(&rungs, "left").series,
             vec![
-                contact("lever", "finished"),
+                contact("lever", "completed"),
                 cond("lever", "lever.echo.track == 'left'"),
                 cond("lever", "lever.echo.ok"),
+            ]
+        );
+        // One entry that reads lever's status: it is decided whatever lever
+        // ended as
+        assert_eq!(
+            rung(&rungs, "siding").series,
+            vec![
+                contact("lever", "finished"),
+                cond("lever", "lever.status == 'failed'"),
+            ]
+        );
+        // Two entries, one that reads its prerequisite's status and one that
+        // doesn't: the second needs its prerequisite completed
+        assert_eq!(
+            rung(&rungs, "report").series,
+            vec![
+                contact("lever", "finished"),
+                contact("left", "finished"),
+                El::Parallel {
+                    branches: vec![
+                        vec![cond("lever", "lever.status == 'skipped'")],
+                        vec![contact("left", "completed"), cond("left", "INPUT.report")],
+                    ]
+                },
             ]
         );
         // Two entries with conditions: either one is enough
@@ -823,7 +923,10 @@ activities:
                 contact("left", "completed"),
                 contact("lever", "finished"),
                 El::Parallel {
-                    branches: vec![vec![cond("lever", "lever.echo.x")], vec![El::Shunt]]
+                    branches: vec![
+                        vec![contact("lever", "completed"), cond("lever", "lever.echo.x")],
+                        vec![El::Shunt]
+                    ]
                 },
             ]
         );
@@ -853,7 +956,7 @@ activities:
                     branches: vec![
                         vec![
                             El::FirstRound,
-                            contact("dial", "finished"),
+                            contact("dial", "completed"),
                             cond("dial", "dial.echo.room < dial.echo.setpoint"),
                         ],
                         vec![
@@ -1085,6 +1188,42 @@ activities:
         assert_eq!(r[0]["note"], "on_timeout: continue");
         assert_eq!(r[1]["value"], 3);
         assert_eq!(r[2]["value"], DEFAULT_ITERATION_LIMIT);
+    }
+
+    #[test]
+    fn datasheet_success_and_workflow_budget() {
+        // No settings.success: the workflow succeeds when no step fails
+        let plain = wf("activities:\n  - { key: a, activity_name: echo }\n");
+        assert_eq!(success(&plain), Value::Null);
+        assert!(ratings(&plain).is_empty());
+
+        let w = wf(r#"
+settings:
+  budget: { limit: 0.5, action: abort }
+  success:
+    any_of: [play, house_tune]
+activities:
+  - { key: play, activity_name: echo }
+  - key: house_tune
+    activity_name: echo
+    depends_on:
+      - activity_key: play
+        conditions: ["{{ play.status == 'failed' }}"]
+"#);
+        assert_eq!(
+            success(&w),
+            json!({ "all_of": [], "any_of": ["play", "house_tune"] })
+        );
+        let r = ratings(&w);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["parameter"], "Workflow budget");
+        assert_eq!(r[0]["value"], 0.5);
+        assert_eq!(r[0]["note"], "on overrun: abort");
+
+        let both = wf(
+            "settings:\n  success: { all_of: [a] }\nactivities:\n  - { key: a, activity_name: echo }\n",
+        );
+        assert_eq!(success(&both), json!({ "all_of": ["a"], "any_of": [] }));
     }
 
     #[test]

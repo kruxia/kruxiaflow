@@ -3,6 +3,13 @@
 # pulled three times in all (retry.max_attempts: 3); a flooded engine that
 # never catches fails, and the mechanic is called instead of mowing.
 #
+# settings.success says what the job needs: the lawn mowed, or the mechanic
+# called. So a cord that never catches does not fail the workflow: mow is
+# skipped, call_mechanic runs, and the job ends completed with pull_cord
+# marked failed. Without the setting the workflow would fail with pull_cord
+# and call_mechanic could never run, so the engine refuses the definition
+# (docs/architecture.md, "How a Workflow Ends").
+#
 # Each pull is a postgres_query on the test's own database
 # ({{SECRET.shop_db_url}}), counting pulls in a sequence that prime creates
 # for this run. A retry runs the same query again, and nextval keeps
@@ -10,6 +17,10 @@
 # until the count reaches INPUT.catches_on. call_mechanic reads the count
 # after the last failed pull.
 name: machine_pull_start_mower
+
+settings:
+  success:
+    any_of: [mow, call_mechanic]
 
 activities:
   - key: prime

@@ -10,7 +10,7 @@ The shop is an R&D exploration. Its opportunity and value are still being discov
 
 - **Simple machines** exercise one engine function.
 - **Compound machines** combine about three. Interactions are where the most interesting behaviour shows up.
-- **A trap** is a machine of either kind that reproduces a known bug, labelled with its issue number, or several when it needs them all fixed. It's expected to fail until the fix lands. When it passes, take the label off. A trap can name the runs that show its bug; the card's other runs are judged as works or broken.
+- **A trap** is a machine of either kind that reproduces a known bug, labelled with its issue number, or several when it needs them all fixed. It's expected to fail until the fix lands. When it passes, take the label off. A trap can name the runs that show its bug; the card's other runs are judged as works or broken. No machine carries a trap label on 0.15.1: the nineteen built as traps (for #18, #19, #25 to #30, #32, #37, #38, #40 and #79) have had theirs taken off, and a comment at the top of each card says which bug it was built for.
 
 ## Running
 
@@ -99,7 +99,7 @@ There are two views of the same results, each for its own audience: the Shop Flo
 
 **Terms.** Both pages share a glossary, `views/glossary.json`: for each word the pages use, what it means in Kruxia Flow, and links to the docs that explain it. Kruxia Flow's own words (step, `depends_on`, signal, round...) are listed apart from the analogies (schematic, coil, pinout, title block...), and an analogy also says what the word means in hardware. **Explain terms** on the Floor, or the **?** button in the Stack's tool bar, marks the first use of each word in each bay or panel; pointing at one, focusing it or tapping it opens a card with its meaning and docs links. The choice is remembered in the browser. The Floor lists every term under its notes, and the Stack on its legend card. The runner puts the glossary into each page, and `glossary_is_valid` checks that every term is complete and every docs link names a file and heading in the tree.
 
-`views/rendered/` holds both pages already rendered, so you can open them in a browser without running anything. They are a snapshot from 2026-11-24 on one host (m4), with eight results sets: two trees, each in bench and shop mode, plain and with the plug pulled. `main` is the engine as released (v0.12.6); `mecha` is `main` with the open fix branches merged. The snapshot isn't kept current: a run writes fresh pages into `MACHINE_SHOP_OUT`.
+`views/rendered/` holds both pages already rendered, so you can open them in a browser without running anything. They are a snapshot from 2026-12-24 (UTC) on one host (m4), with four results sets from one tree: `main` at v0.15.1 with the shop merged in, in bench and shop mode, plain and with the plug pulled. The snapshot isn't kept current: a run writes fresh pages into `MACHINE_SHOP_OUT`.
 
 #### The Stack's sheets for engineers
 
@@ -108,7 +108,7 @@ Each machine card has five sheets, picked with the buttons at its top; the arrow
 | Sheet     | What it shows                                                                                                                                                                                                                                                                                                                                                                                              |
 |-----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Card      | The story, functions, runs and notes                                                                                                                                                                                                                                                                                                                                                                       |
-| Datasheet | Features (the card's functions), a pinout, absolute maximum ratings, min/typ/max characteristics over every run in every results set, and one run's timing diagram                                                                                                                                                                                                                                         |
+| Datasheet | Features (the card's functions), a pinout, what the workflow's success is, absolute maximum ratings, min/typ/max characteristics over every run in every results set, and one run's timing diagram                                                                                                                                                                                                         |
 | Ladder    | One rung per step, drawn from `workflow.yaml`                                                                                                                                                                                                                                                                                                                                                              |
 | Timing    | A logic-analyzer trace per run of one results set: a channel per step, high from `ActivityScheduled` to `ActivityCompleted` or `ActivityFailed`, dashed mid-level while it waits for a signal, an active-low `/INT` line for signals taken, and a time axis in ms or s. In plug mode each run's twin is drawn under it, with the engine's downtime hatched as `PLUG` and a stamp for how the twin came out |
 | Code      | The machine's whole `workflow.yaml`, one block per activity. The ladder's coils and the timing diagrams' step names open a panel at that activity, with a button that brings you here with it highlighted                                                                                                                                                                                                  |
@@ -117,11 +117,12 @@ The ladder follows the engine's dependency rules (`docs/conditional-branching.md
 
 - **A `depends_on` entry with no conditions** is a contact, closed once its step completes. Contacts in series all have to close, so a fan-in is an AND.
 - **An entry with conditions** is a "finished" contact in series (completed, failed or skipped), and its conditions sit on a branch of their own. The engine runs a step when any entry applies, so those branches are in parallel (OR). Beside an unconditional entry they don't gate the step, and a shunt across them shows it.
+- **An entry with conditions applies only when its step completed,** unless one of the conditions reads that step's `status`. So a branch whose conditions don't read it starts with a "completed" contact. An entry on its own has that one contact in place of the "finished" one.
 - **A loop's back-edge** (the `depends_on` entry that closes the loop, found by walking `depends_on` from the steps with none, in file order) is a seal-in branch, in parallel with the way in, which carries a first-round contact. A loop step's rounds pass through a CTU counter preset to `iteration_limit`, or the engine's default of 100.
 - **`settings.delay`** is an on-delay (TON) in series.
 - **A signal wait** drives a TON timer preset to `timeout_seconds`, and the coil through the signal's interrupt contact; the timer's done contact drives what `on_timeout` says.
 
-The pinout's inputs are the `INPUT` fields and secrets the workflow reads, and each signal it waits for, as an interrupt pin. Its outputs are the declared outputs of the steps nothing depends on. The ratings are the limits the workflow sets: `iteration_limit`, signal timeouts, activity timeouts, retry attempts, delays and budgets.
+The pinout's inputs are the `INPUT` fields and secrets the workflow reads, and each signal it waits for, as an interrupt pin. Its outputs are the declared outputs of the steps nothing depends on. The ratings are the limits the workflow sets: `iteration_limit`, signal timeouts, activity timeouts, retry attempts, delays and budgets, the workflow's own budget included. Success is read from `settings.success`: the steps that must all complete, and those of which one must. A workflow without it succeeds when no step fails. The Floor shows the same line in each bay's card.
 
 Every sheet carries a drafting title block: a drawing number that stays with the machine (`MS-` and five digits of a hash of its directory name), the revision (the tree label and commit of the results set shown), drawn by (the Stack, from the workflow), checked by (that results set) and its date. The sheets show the newest results set that ran the machine, or the one picked on the datasheet or timing sheet. A results set without timelines says "no timeline in this result set".
 
@@ -148,7 +149,7 @@ Each run ends as one of four results:
 | known broken | A trap that still shows its bug                          | No             |
 | fixed        | A trap that now passes: take the trap label off its card | No             |
 
-**A workflow the engine won't deploy** is a result too, not a crash. When `POST /api/v1/workflow_definitions` rejects a machine's `workflow.yaml`, each of its runs ends with the workflow `not_deployed`, every step `absent`, and the validator's message as the problem: known broken for a trap, broken otherwise. The other machines still run. A bug can show this way: the ferris wheel's valid loop fails validation on an engine that picks the back-edge by key order (#26).
+**A workflow the engine won't deploy** is a result too, not a crash. When `POST /api/v1/workflow_definitions` rejects a machine's `workflow.yaml`, each of its runs ends with the workflow `not_deployed`, every step `absent`, and the validator's message as the problem: known broken for a trap, broken otherwise. The other machines still run. A bug can show this way: the ferris wheel's valid loop fails validation on an engine that picks the back-edge by key order (#26). So can a machine written against older rules: since 0.15.0 the engine refuses a definition whose failure-conditioned step could never run (see [How a machine ends](#how-a-machine-ends)).
 
 ## Two ways to use it
 
@@ -220,6 +221,21 @@ Rules:
 - **Write expectations from the docs and the intended behaviour,** never by running the machine and copying what it did.
 - **Use real activities and their real output names.** For example, `echo` returns its parameters as the output `echo`.
 - **Keep a machine correct whatever else is running.** Use its own inputs, and depend on nothing outside it.
+- **Follow the rules for how a workflow ends** (below) in every run that has a failure in it.
+
+### How a machine ends
+
+A machine is an ordinary workflow, so it ends the way [`docs/architecture.md`](../docs/architecture.md#how-a-workflow-ends) says a workflow ends. A card that expects anything else is wrong, however natural the picture makes it look.
+
+- **A workflow fails at the moment its success can no longer be reached,** and from then on nothing is scheduled. Without `settings.success`, that is when the first step fails for good. In the jammed gear, the gear fails and the workflow with it.
+- **A failed workflow is done.** No step runs because the workflow failed. A card must never expect a run whose workflow is `failed` to show a step that started after the failure.
+- **A step that had not started when the workflow failed is `skipped`,** with no runs. A step a worker was already running finishes and is recorded. In the printing press, the three plates that printed before yellow gave up stay `completed`, and the press is `skipped`.
+- **A step conditioned on a failure is a way to still succeed.** A machine with a `{{ <step>.status == 'failed' }}` dependency says in `settings.success` which steps make the run a success, and a run that takes the failure branch ends `completed`, with the failed step still `failed`. The dead man's switch, the jukebox and the pull-start mower are built this way. Without `settings.success` the engine refuses the definition.
+- **A workflow ends `completed` only when every step has ended.** List each one as `completed`, `failed` or `skipped`.
+
+**The runner checks each card against these rules before it runs anything.** `machine_cards_are_valid` refuses a card whose run expects a workflow status other than `completed` or `failed`, a step left in any other status than `completed`, `failed` or `skipped`, or a workflow status its own steps contradict: `completed` with a failed step and no `settings.success`, say, or `failed` when the steps `settings.success` names completed. It can't see the order steps ended in, so that nothing runs after a failure is for the card's writer to get right, and for the run to show.
+
+The runner reads a run's steps once the workflow has ended and every step shows an ended status, for up to five seconds: the workflow is marked `failed` one orchestrator pass before its unstarted steps are marked `skipped`.
 
 ### Signals
 

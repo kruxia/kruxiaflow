@@ -277,6 +277,15 @@ fn lint_card(dir: &str, card: &Card, workflow_yaml: &str) {
             "machines/{dir}, run '{}': the card must list every step, and only those",
             run.name
         );
+        let steps: BTreeMap<&str, &str> = run
+            .expect
+            .steps
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.status.as_str()))
+            .collect();
+        if let Err(problem) = ending_follows_the_rules(&wf, &run.expect.status, &steps) {
+            panic!("machines/{dir}, run '{}': {problem}", run.name);
+        }
         for o in &run.expect.outputs {
             assert!(
                 keys.contains(&o.step),
@@ -307,9 +316,76 @@ fn lint_card(dir: &str, card: &Card, workflow_yaml: &str) {
     }
 }
 
+/// Whether what a card expects of a run is an ending the engine's rules
+/// allow (`docs/architecture.md`, "How a Workflow Ends"). The rules, not a
+/// run of the machine, say what a card may expect:
+///
+/// - A run ends `completed` or `failed`, with every step `completed`,
+///   `failed` or `skipped`.
+/// - Without `settings.success`, the workflow succeeds when no step failed.
+///   With it, when every step in `all_of` completed and, if `any_of` names
+///   any, one of them did.
+/// - A workflow that did not succeed is `failed`, and nothing ran after it:
+///   that is for the card's writer to see to, since a card doesn't say in
+///   what order its steps ended.
+fn ending_follows_the_rules(
+    workflow: &serde_yaml::Value,
+    status: &str,
+    steps: &BTreeMap<&str, &str>,
+) -> Result<(), String> {
+    if !matches!(status, "completed" | "failed") {
+        return Err(format!(
+            "expects the workflow {status}: a run ends completed or failed"
+        ));
+    }
+    for (step, s) in steps {
+        if !matches!(*s, "completed" | "failed" | "skipped") {
+            return Err(format!(
+                "expects {step} {s}: when a workflow has ended, every step is \
+                 completed, failed or skipped"
+            ));
+        }
+    }
+    let completed = |step: &str| steps.get(step) == Some(&"completed");
+    let named = |list: &str| -> Vec<String> {
+        workflow["settings"]["success"][list]
+            .as_sequence()
+            .map(|s| {
+                s.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (succeeded, why) = if workflow["settings"]["success"].is_mapping() {
+        let (all_of, any_of) = (named("all_of"), named("any_of"));
+        let ok = all_of.iter().all(|k| completed(k))
+            && (any_of.is_empty() || any_of.iter().any(|k| completed(k)));
+        (ok, "settings.success names the steps that must complete")
+    } else {
+        (
+            !steps.values().any(|s| *s == "failed"),
+            "without settings.success a workflow succeeds when no step fails",
+        )
+    };
+    match (status, succeeded) {
+        ("completed", false) => Err(format!(
+            "expects the workflow completed, but by its steps it failed: {why}"
+        )),
+        ("failed", true) => Err(format!(
+            "expects the workflow failed, but by its steps it completed: {why}"
+        )),
+        _ => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A real engine: API server, orchestrator, std worker
 // ---------------------------------------------------------------------------
+
+/// How long after a workflow shows an ended status its steps may take to
+/// show it too (see `Engine::ended_step_statuses`)
+const END_APPLIED_WITHIN: Duration = Duration::from_secs(5);
 
 /// A workflow that has ended: completed, failed or cancelled
 fn is_settled(status: &str) -> bool {
@@ -1070,6 +1146,30 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// The steps of a workflow that has ended, once its end has been
+    /// applied to them.
+    ///
+    /// A workflow that fails early is marked `failed` in the pass that finds
+    /// its success out of reach. The steps that had not started become
+    /// `skipped` in the next pass, the one that processes `WorkflowFailed`,
+    /// and a step a worker was running finishes on its own. So a read made
+    /// the moment the workflow shows `failed` can still find a step
+    /// `not_scheduled`. This reads until every step has ended, for at most
+    /// [`END_APPLIED_WITHIN`], and returns what is there then.
+    async fn ended_step_statuses(&self, id: Uuid) -> BTreeMap<String, String> {
+        let deadline = Instant::now() + END_APPLIED_WITHIN;
+        loop {
+            let statuses = self.step_statuses(id).await;
+            let ended = statuses
+                .values()
+                .all(|s| matches!(s.as_str(), "completed" | "failed" | "skipped"));
+            if ended || Instant::now() >= deadline {
+                return statuses;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// How many times each step completed, from the event log
     async fn step_runs(&self, id: Uuid) -> BTreeMap<String, i64> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
@@ -1264,7 +1364,11 @@ async fn check(engine: &Engine, id: Uuid, status: &str, spec: &RunSpec) -> Obser
             )
         });
     }
-    let statuses = engine.step_statuses(id).await;
+    let statuses = if settled {
+        engine.ended_step_statuses(id).await
+    } else {
+        engine.step_statuses(id).await
+    };
     let runs = engine.step_runs(id).await;
     let steps: BTreeMap<String, Value> = statuses
         .keys()
@@ -2560,6 +2664,7 @@ fn machine_view(dir: &str) -> Value {
         "ladder": machine_shop_stack::ladder(&wf),
         "pins": machine_shop_stack::pins(&wf),
         "ratings": machine_shop_stack::ratings(&wf),
+        "success": machine_shop_stack::success(&wf),
     })
 }
 
@@ -2795,6 +2900,64 @@ fn card_parses_with_edge() {
         card.edge.as_deref(),
         Some("A till waits for a manager, then falls back.\n")
     );
+}
+
+#[test]
+fn a_cards_ending_must_follow_the_rules() {
+    let check = |workflow: &str, status: &str, steps: &[(&str, &str)]| {
+        let wf: serde_yaml::Value = serde_yaml::from_str(workflow).unwrap();
+        ending_follows_the_rules(&wf, status, &steps.iter().copied().collect())
+    };
+    let plain = "activities: []";
+    // Without settings.success: no step failed, or the workflow failed
+    assert!(check(plain, "completed", &[("a", "completed"), ("b", "skipped")]).is_ok());
+    assert!(check(plain, "failed", &[("a", "failed"), ("b", "skipped")]).is_ok());
+    let err = check(plain, "completed", &[("a", "failed"), ("b", "completed")]).unwrap_err();
+    assert!(err.contains("by its steps it failed"), "{err}");
+    let err = check(plain, "failed", &[("a", "completed")]).unwrap_err();
+    assert!(err.contains("by its steps it completed"), "{err}");
+
+    // With any_of: a failed step is no failure while a named step completed
+    let any = "settings:\n  success:\n    any_of: [mow, call_mechanic]\nactivities: []";
+    let flooded = [
+        ("pull_cord", "failed"),
+        ("mow", "skipped"),
+        ("call_mechanic", "completed"),
+    ];
+    assert!(check(any, "completed", &flooded).is_ok());
+    assert!(check(any, "failed", &flooded).is_err());
+    let neither = [
+        ("pull_cord", "failed"),
+        ("mow", "skipped"),
+        ("call_mechanic", "skipped"),
+    ];
+    assert!(check(any, "failed", &neither).is_ok());
+    assert!(check(any, "completed", &neither).is_err());
+
+    // With all_of: every named step must have completed, failed or not
+    let all = "settings:\n  success:\n    all_of: [a, b]\nactivities: []";
+    assert!(
+        check(
+            all,
+            "completed",
+            &[("a", "completed"), ("b", "completed"), ("c", "failed")]
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            all,
+            "failed",
+            &[("a", "completed"), ("b", "skipped"), ("c", "completed")]
+        )
+        .is_ok()
+    );
+    assert!(check(all, "completed", &[("a", "completed"), ("b", "skipped")]).is_err());
+
+    // A run that has ended leaves no step unended, and ends one of two ways
+    let err = check(plain, "failed", &[("a", "failed"), ("b", "not_scheduled")]).unwrap_err();
+    assert!(err.contains("b not_scheduled"), "{err}");
+    assert!(check(plain, "running", &[("a", "completed")]).is_err());
 }
 
 #[test]
