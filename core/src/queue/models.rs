@@ -1,3 +1,4 @@
+use crate::events::{NewWorkflowEvent, WorkflowEventType};
 use crate::workflow::outputs::{ActivityOutput, ActivityOutputDefinition};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -169,10 +170,66 @@ pub struct StaleActivityInfo {
     pub max_retries: i32,
 }
 
+impl StaleActivityInfo {
+    /// The terminal `ActivityFailed` event of an activity that was marked
+    /// failed because it passed its timeout. The queue writes it in the
+    /// transaction that marks the row
+    /// ([`ActivityQueue::reclaim_stale_activities`](super::ActivityQueue::reclaim_stale_activities)).
+    pub fn timed_out_event(&self) -> NewWorkflowEvent {
+        NewWorkflowEvent {
+            workflow_id: self.workflow_id,
+            event_type: WorkflowEventType::ActivityFailed,
+            activity_key: Some(self.activity_key.clone()),
+            payload: serde_json::json!({
+                "error": format!(
+                    "Activity timed out after {} retries (max_retries={})",
+                    self.retry_count, self.max_retries
+                ),
+                "error_code": "ACTIVITY_TIMEOUT",
+                "retry_count": self.retry_count,
+                "max_retries": self.max_retries,
+                "will_retry": false,
+                "attempt": self.retry_count + 1,
+            }),
+            iteration: self.iteration,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_timed_out_event_is_a_terminal_activity_failed() {
+        let workflow_id = Uuid::now_v7();
+        let event = StaleActivityInfo {
+            workflow_id,
+            activity_key: "fetch".to_string(),
+            iteration: Some(2),
+            action: StaleActivityAction::MarkedFailed,
+            retry_count: 3,
+            max_retries: 3,
+        }
+        .timed_out_event();
+
+        assert_eq!(event.workflow_id, workflow_id);
+        assert_eq!(event.event_type, WorkflowEventType::ActivityFailed);
+        assert_eq!(event.activity_key.as_deref(), Some("fetch"));
+        assert_eq!(event.iteration, Some(2));
+        assert_eq!(
+            event.payload,
+            json!({
+                "error": "Activity timed out after 3 retries (max_retries=3)",
+                "error_code": "ACTIVITY_TIMEOUT",
+                "retry_count": 3,
+                "max_retries": 3,
+                "will_retry": false,
+                "attempt": 4,
+            })
+        );
+    }
 
     // =========================================================================
     // ActivityResult tests

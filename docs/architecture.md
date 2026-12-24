@@ -2997,6 +2997,12 @@ A worker's completion or failure changes the activity's queue row and writes the
 
 **Why:** the MVP keeps the queue and the event store in one PostgreSQL database, so one transaction is exact and costs no new moving parts. It ties `PostgresQueue` to the PostgreSQL event store: a queue or an event store outside PostgreSQL (post-MVP SQS or Kafka) would write the event to an outbox table in the queue's transaction and relay it from there, instead of calling `insert_event`.
 
+**A timeout's failure and its event commit together**
+
+The orchestrator's stale sweep calls `ActivityQueue::reclaim_stale_activities`, which finds running activities past their timeout. One with a try left is reset to `pending`, with no event: the next attempt's report is what the workflow hears. One with no try left, or whose workflow has ended, is marked `failed`, and `PostgresQueue` writes its terminal `ActivityFailed` event (`StaleActivityInfo::timed_out_event`, `error_code` `ACTIVITY_TIMEOUT`) with `events::insert_event` in the same transaction, and announces it once the transaction commits. The sweep itself publishes nothing. If the engine stops partway, or the event cannot be written, neither is recorded: the row is still `running` and past its timeout, so the next sweep reclaims it again. As two separate writes, a stop between them left the row `failed` with no event; the sweep reads only `running` rows, so nothing found it again and its workflow stayed `running` for good (#85).
+
+**Why:** the same as for a worker's report. The sweep is the last thing that looks at such a row, so a failure it records without the event is lost for good; the transaction makes that impossible instead of adding a second sweep to repair it. One transaction covers the whole batch (up to 100 rows), so an event that cannot be written holds back the batch until the next sweep (`KRUXIAFLOW_ORCHESTRATOR_TIMEOUT_CHECK_INTERVAL_SECS`, 30 by default).
+
 **Worker wake: claiming without a short poll timer**
 
 Workers claim activities only through `claim_next` (`POST /api/v1/workers/poll`). What changes with the wake is when they ask. An activity becomes claimable in one of two ways, and each is handled differently:
