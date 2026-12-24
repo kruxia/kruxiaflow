@@ -135,7 +135,7 @@
 #   tool for real-time web-grounded research
 
 name: agentic_research_complete
-description: Complete iterative research workflow with model fallback, every round's results kept, and dual success/failure paths
+# Complete iterative research workflow with model fallback, every round's results kept, and dual success/failure paths
 
 activities:
   # Step 1: Iterative research via Haiku 4.5 (loops until sufficient)

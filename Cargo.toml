@@ -23,7 +23,7 @@ tag-name = "v{{version}}"
 pre-release-commit-message = "release: v{{version}}"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.15.1"
 edition = "2024"
 authors = ["Sean Harrison <sah@kruxia.com>"]
 license = "Apache-2.0"
@@ -66,6 +66,10 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 
 # Authentication
 jsonwebtoken = "9.3"
+# Already in the tree through jsonwebtoken: used to take the public half of
+# the signing key (kruxiaflow-oauth)
+ring = "0.17"
+pem = "3"
 bcrypt = "0.15"
 sha2 = "0.10"
 

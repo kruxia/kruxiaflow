@@ -53,6 +53,18 @@ impl From<FileMetadata> for UploadActivityFileResponse {
     }
 }
 
+/// Response for DELETE /api/v1/workflows/{workflow_id}/files
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeleteWorkflowFilesResponse {
+    /// Workflow ID
+    #[schema(example = "550e8400-e29b-41d4-a716-446655440000")]
+    pub workflow_id: Uuid,
+
+    /// How many files were deleted: 0 if the workflow had none
+    #[schema(example = 3)]
+    pub deleted: u64,
+}
+
 /// File information for activity output
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FileInfo {
