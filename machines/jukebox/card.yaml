@@ -1,0 +1,40 @@
+# First built as a trap for #79, since fixed. Its trap label is off, so its
+# runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): The refusal marks the request failed in place, in a
+# pass that has already chosen what to schedule. No event follows to start
+# another pass, so the house tune is never scheduled and the workflow stays
+# running until the run's timeout.
+name: Jukebox
+kind: simple
+picture: >
+  A jukebox takes a coin and looks up the record's price. The record asked
+  for costs more than the coin, so the jukebox refuses it before the needle
+  drops, and plays its free house tune instead. Something played, so the
+  night is a success; the request is marked as the part that failed.
+edge: >
+  A clinic's kiosk asks a cloud model for a summary, but the shift's budget
+  can't cover the estimate. The engine refuses the call before it is made,
+  and the kiosk prints the standard leaflet instead, which is all the visit
+  needs.
+functions:
+  - an llm_prompt refused on its cost estimate, before it is scheduled
+  - "settings.success with any_of: the refusal does not fail the workflow, because the other step it names can still complete"
+  - a step on the failure branch of a budget refusal ("{{ request.status == 'failed' }}") runs, as the other way to succeed
+  - a workflow that completes with a failed step, which stays failed
+runs:
+  - name: the coin is short
+    timeout_seconds: 10
+    expect:
+      status: completed
+      steps:
+        price_list: { status: completed, runs: 1 }
+        request: { status: failed, runs: 0 }
+        house_tune: { status: completed, runs: 1 }
+      outputs:
+        - step: house_tune
+          output: echo
+          equals:
+            tune: house tune
+            request: failed
