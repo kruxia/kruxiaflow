@@ -618,7 +618,7 @@ sudo -u postgres psql -d kruxiaflow -c "CREATE EXTENSION IF NOT EXISTS pg_stat_s
 
 **`migration <version> was previously applied but has been modified`**: The database was migrated by a binary whose copy of that migration differs from the new binary's, which typically happens with a build made from an uncommitted working tree. Released versions do not modify published migrations. If the database holds nothing you need, drop and recreate it (see [Install PostgreSQL 17](#2-install-postgresql-17), including both `CREATE EXTENSION` statements) and restart the service. Otherwise, compare the two versions of the migration before changing anything in `_sqlx_migrations`.
 
-**`sorry, too many clients already` / pool timeouts**: Kruxia Flow's pool maximum (`KRUXIAFLOW_DB_MAX_CONNECTIONS`, default 100 for `serve`) exceeds PostgreSQL's `max_connections`. Lower the pool maximum or raise `max_connections` (see [Configure PostgreSQL for Low Memory](#3-configure-postgresql-for-low-memory)).
+**`sorry, too many clients already` / pool timeouts**: Kruxia Flow's pool maximum (`KRUXIAFLOW_DB_MAX_CONNECTIONS`, default 100 for `serve`) exceeds PostgreSQL's `max_connections`. Lower the pool maximum or raise `max_connections` (see [Configure PostgreSQL for Low Memory](#3-configure-postgresql-for-low-memory)). From 0.16.1 each command checks this as it starts and logs a warning (`This process can open up to ... database connections, but PostgreSQL allows role ...`) that gives the value to set.
 
 ---
 

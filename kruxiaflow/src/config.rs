@@ -145,7 +145,8 @@ pub struct DbPoolArgs {
         help = "Maximum database pool connections (default depends on command)",
         long_help = "Maximum number of connections in the database pool.\n\
 Keep this below PostgreSQL's max_connections minus\n\
-superuser_reserved_connections.\n\n\
+superuser_reserved_connections; a warning is logged at startup\n\
+if the pool can grow past what the server allows.\n\n\
 Defaults: serve 100, api 200, orchestrator 50, worker 10\n\
 Example: --db-max-connections 15"
     )]
@@ -240,6 +241,16 @@ impl EventWakeArgs {
         match self.event_wake {
             EventWake::Notify => kruxiaflow_core::EventWakeMode::Notify,
             EventWake::Poll => kruxiaflow_core::EventWakeMode::Poll,
+        }
+    }
+
+    /// Connections a process in this mode opens beside its pool: the
+    /// announcer's own, for commit notifications. The `LISTEN` connection is
+    /// taken from the pool.
+    pub fn connections_outside_pool(&self) -> u32 {
+        match self.event_wake {
+            EventWake::Notify => 1,
+            EventWake::Poll => 0,
         }
     }
 
@@ -545,6 +556,18 @@ impl ApiConfig {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[test]
+    fn notify_mode_opens_one_connection_outside_the_pool() {
+        let notify = EventWakeArgs {
+            event_wake: EventWake::Notify,
+        };
+        assert_eq!(notify.connections_outside_pool(), 1);
+        let poll = EventWakeArgs {
+            event_wake: EventWake::Poll,
+        };
+        assert_eq!(poll.connections_outside_pool(), 0);
+    }
 
     // =========================================================================
     // CacheConfig tests

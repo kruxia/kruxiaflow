@@ -669,6 +669,8 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
         .map_err(|e| anyhow::anyhow!("Failed to connect to database: {}", e))?;
 
     tracing::info!("Database connection successful");
+    crate::db_limits::warn_if_pool_exceeds_server(&pool, cmd.event_wake.connections_outside_pool())
+        .await;
 
     // 2. Create shared services
     tracing::info!("Initializing services...");

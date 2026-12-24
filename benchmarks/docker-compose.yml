@@ -6,6 +6,11 @@ services:
       POSTGRES_USER: kruxiaflow
       POSTGRES_PASSWORD: kruxiaflow
       POSTGRES_DB: kruxiaflow
+    # Two `serve` processes share this database (kruxiaflow and
+    # kruxiaflow-py-std-server), each with a pool of up to 100 connections and
+    # one more for commit notifications. PostgreSQL's default of 100 is below
+    # even one of them (#68).
+    command: [ "postgres", "-c", "max_connections=300" ]
     volumes:
       - kruxiaflow_pg_data:/var/lib/postgresql
     healthcheck:
