@@ -423,12 +423,12 @@ pub mod tests {
             _workflow_id: Uuid,
             _activity_key: &str,
             _filename: &str,
-        ) -> Result<(), StorageError> {
-            Ok(())
+        ) -> Result<bool, StorageError> {
+            Ok(false)
         }
 
-        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<(), StorageError> {
-            Ok(())
+        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<u64, StorageError> {
+            Ok(0)
         }
 
         async fn get_file_reference(

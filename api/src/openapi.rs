@@ -1,6 +1,6 @@
 use crate::dto::{
-    ActivityOutputSummary, FileInfo, GetActivityOutputResponse, GetWorkflowOutputResponse,
-    UploadActivityFileResponse,
+    ActivityOutputSummary, DeleteWorkflowFilesResponse, FileInfo, GetActivityOutputResponse,
+    GetWorkflowOutputResponse, UploadActivityFileResponse,
 };
 use crate::error::{ApiError, ApiErrorResponse, ErrorCode};
 use crate::handlers::cache::{InvalidatePatternRequest, InvalidateResponse};
@@ -27,8 +27,8 @@ use crate::handlers::workflow_definitions::{
     GetWorkflowDefinitionResponse, ListWorkflowDefinitionsResponse, WorkflowDefinitionSummary,
 };
 use crate::handlers::workflows::{
-    ActivityState, GetWorkflowResponse, ListWorkflowsResponse, SubmitWorkflowRequest,
-    SubmitWorkflowResponse, WorkflowSummary,
+    ActivityState, CancelWorkflowRequest, CancelWorkflowResponse, GetWorkflowResponse,
+    ListWorkflowsResponse, SubmitWorkflowRequest, SubmitWorkflowResponse, WorkflowSummary,
 };
 use crate::health::{LivenessResponse, PoolMetricsResponse, ReadinessResponse, ServiceInfo};
 use utoipa::OpenApi;
@@ -73,6 +73,7 @@ use utoipa::OpenApi;
         crate::handlers::workflows::submit_workflow,
         crate::handlers::workflows::get_workflow,
         crate::handlers::workflows::list_workflows,
+        crate::handlers::workflows::cancel_workflow,
 
         // Recurring Schedules
         crate::handlers::schedules::create_schedule,
@@ -86,6 +87,8 @@ use utoipa::OpenApi;
         crate::handlers::outputs::get_workflow_output,
         crate::handlers::outputs::download_activity_file,
         crate::handlers::outputs::upload_activity_file,
+        crate::handlers::outputs::delete_activity_file,
+        crate::handlers::outputs::delete_workflow_files,
 
         // Worker Activity APIs
         crate::handlers::workers::poll_activities,
@@ -145,6 +148,8 @@ use utoipa::OpenApi;
             ActivityState,
             ListWorkflowsResponse,
             WorkflowSummary,
+            CancelWorkflowRequest,
+            CancelWorkflowResponse,
 
             // Recurring Schedule schemas
             CreateScheduleRequest,
@@ -158,6 +163,7 @@ use utoipa::OpenApi;
             ActivityOutputSummary,
             FileInfo,
             UploadActivityFileResponse,
+            DeleteWorkflowFilesResponse,
 
             // Worker Activity schemas
             PollActivitiesRequest,

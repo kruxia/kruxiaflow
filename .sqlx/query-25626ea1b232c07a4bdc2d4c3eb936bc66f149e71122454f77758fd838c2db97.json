@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO workflow_events (workflow_id, event_type, activity_key, payload)\n            VALUES ($1, $2, NULL, $3)\n            ON CONFLICT (workflow_id, event_type, activity_key, iteration, ((payload->>'attempt'))) DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        {
+          "Custom": {
+            "name": "workflow_event_type",
+            "kind": {
+              "Enum": [
+                "WorkflowCreated",
+                "WorkflowUpdated",
+                "ActivityScheduled",
+                "ActivityCompleted",
+                "ActivityFailed",
+                "WorkflowCompleted",
+                "WorkflowFailed",
+                "ActivityWaiting",
+                "ActivitySignaled",
+                "WorkflowCancelled"
+              ]
+            }
+          }
+        },
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "25626ea1b232c07a4bdc2d4c3eb936bc66f149e71122454f77758fd838c2db97"
+}

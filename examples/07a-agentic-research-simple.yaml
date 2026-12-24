@@ -101,7 +101,7 @@
 # 2. Or use US-3.4+ Output Field Extraction feature (see implementation plan)
 
 name: simple_agentic_research
-description: Simple iterative research workflow demonstrating loop fundamentals (LLM-only, no external APIs)
+# Simple iterative research workflow demonstrating loop fundamentals (LLM-only, no external APIs)
 activities:
   # Step 1: Create research plan (runs once)
   - key: initialize

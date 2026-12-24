@@ -58,7 +58,7 @@ async fn waiting_workflow(pool: &PgPool) -> Uuid {
             activity_key: "approve".to_string(),
             event_name: "go".to_string(),
             on_timeout: OnTimeout::Fail,
-            timeout_seconds: 300,
+            timeout_seconds: Some(300),
             iteration: None,
         })
         .await

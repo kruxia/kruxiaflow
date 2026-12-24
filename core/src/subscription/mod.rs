@@ -18,6 +18,6 @@ pub use models::{
     SignalRefusal, SignalRequest,
 };
 pub use postgres_subscription::{
-    PostgresSubscriptionService, discard_held_signals, take_held_signal,
+    PostgresSubscriptionService, close_waits, discard_held_signals, take_held_signal,
 };
 pub use service::{Result, SubscriptionError, SubscriptionService};

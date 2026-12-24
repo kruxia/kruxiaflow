@@ -289,7 +289,7 @@ mod tests {
                 activity_key: request.activity_key,
                 event_name: request.event_name,
                 on_timeout: kruxiaflow_core::workflow::OnTimeout::Fail,
-                timeout_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                timeout_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
                 signal_data: request.data,
                 created_at: chrono::Utc::now(),
                 iteration: None,

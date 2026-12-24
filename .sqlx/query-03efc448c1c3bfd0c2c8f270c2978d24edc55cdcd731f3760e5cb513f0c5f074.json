@@ -29,7 +29,8 @@
                 "WorkflowCompleted",
                 "WorkflowFailed",
                 "ActivityWaiting",
-                "ActivitySignaled"
+                "ActivitySignaled",
+                "WorkflowCancelled"
               ]
             }
           }

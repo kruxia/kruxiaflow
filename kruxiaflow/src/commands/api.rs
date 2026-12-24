@@ -114,8 +114,7 @@ pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Re
     // Load RSA keys for JWT signing/verification from environment
     let rsa_private_key_pem = std::env::var("KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM").context(
         "KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM environment variable is required. \
-             Generate keys with: openssl genrsa -out private.pem 2048 && \
-             openssl rsa -in private.pem -pubout -out public.pem",
+             Generate one with: openssl genrsa -out private.pem 2048",
     )?;
 
     let rsa_public_key_pem = std::env::var("KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM").ok();
