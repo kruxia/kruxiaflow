@@ -198,6 +198,8 @@ pub async fn execute(cmd: OrchestratorCommand, database_url: String) -> Result<(
         .map_err(|e| anyhow::anyhow!("Failed to connect to database: {}", e))?;
 
     tracing::info!("Database connection established");
+    crate::db_limits::warn_if_pool_exceeds_server(&pool, cmd.event_wake.connections_outside_pool())
+        .await;
 
     // Create event source
     let event_source: Arc<dyn EventSource> =

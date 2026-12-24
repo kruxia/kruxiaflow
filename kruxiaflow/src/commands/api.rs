@@ -110,6 +110,11 @@ pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Re
         .context("Database connectivity test failed")?;
 
     tracing::info!("Database connectivity verified");
+    crate::db_limits::warn_if_pool_exceeds_server(
+        &db_pool,
+        cmd.event_wake.connections_outside_pool(),
+    )
+    .await;
 
     // Load RSA keys for JWT signing/verification from environment
     let rsa_private_key_pem = std::env::var("KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM").context(
