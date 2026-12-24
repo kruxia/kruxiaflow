@@ -70,7 +70,7 @@
 # - If email fails: order still valid (email can be retried manually)
 
 name: order_processing
-description: Process order with inventory check, payment, database transaction, and email confirmation
+# Process order with inventory check, payment, database transaction, and email confirmation
 
 activities:
   # Step 1: Validate inventory availability

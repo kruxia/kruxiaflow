@@ -69,6 +69,11 @@ impl PostgresAuthService {
     ///
     /// RSA keys are loaded from config and cached in memory for fast token
     /// validation (<1ms per request).
+    ///
+    /// Tokens are verified with `rsa_public_key_pem` or, when the config has
+    /// none, with the public half of the private key. The pair is tried once
+    /// before the service is returned: with a public key that is not the
+    /// private key's, every token would be issued and then refused (#63).
     pub fn new(pool: PgPool, config: AuthConfig) -> Result<Self, AuthError> {
         // Parse RSA private key for signing
         let encoding_key = EncodingKey::from_rsa_pem(config.rsa_private_key_pem.as_bytes())
@@ -76,23 +81,52 @@ impl PostgresAuthService {
                 AuthError::InternalError(format!("Failed to parse RSA private key: {}", e))
             })?;
 
-        // Parse RSA public key for verification
-        // If public key is provided, use it; otherwise try to use private key
-        let decoding_key = if let Some(ref public_key_pem) = config.rsa_public_key_pem {
-            DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|e| {
-                AuthError::InternalError(format!("Failed to parse RSA public key: {}", e))
-            })?
-        } else {
-            // Try to use private key for decoding (works with some key formats)
-            DecodingKey::from_rsa_pem(config.rsa_private_key_pem.as_bytes())
-                .map_err(|e| AuthError::InternalError(format!("Failed to create RSA decoding key from private key: {}. Provide rsa_public_key_pem in config.", e)))?
+        // The key tokens are verified with
+        let decoding_key = match config.rsa_public_key_pem.as_deref() {
+            Some(public_key_pem) => {
+                DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).map_err(|e| {
+                    AuthError::InternalError(format!("Failed to parse RSA public key: {}", e))
+                })?
+            }
+            None => public_half(&config.rsa_private_key_pem)?,
         };
 
-        Ok(Self {
+        let service = Self {
             pool,
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(decoding_key),
             config,
+        };
+        service.check_key_pair()?;
+        Ok(service)
+    }
+
+    /// Sign a token and verify it, so that keys which cannot do both are
+    /// refused when the service starts and not at the first request.
+    fn check_key_pair(&self) -> Result<(), AuthError> {
+        let now = Utc::now().timestamp();
+        let token = self
+            .sign_jwt(Claims {
+                sub: "key-pair-check".to_string(),
+                jti: Uuid::now_v7().to_string(),
+                iss: self.config.jwt_issuer.clone(),
+                aud: self.config.jwt_audience.clone(),
+                exp: now + 60,
+                iat: now,
+            })
+            .map_err(|e| {
+                AuthError::InternalError(format!("The RSA private key cannot sign a token: {}", e))
+            })?;
+
+        self.verify_jwt(&token).map(|_| ()).map_err(|_| {
+            AuthError::InternalError(
+                "The RSA public key does not verify what the RSA private key signs: they are \
+                 not a pair, and every token issued would be refused. Give the private key's \
+                 own public key (KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM; \
+                 `openssl rsa -in private.pem -pubout`), or give none: it is then taken from \
+                 the private key."
+                    .to_string(),
+            )
         })
     }
 
@@ -120,6 +154,34 @@ impl PostgresAuthService {
                 _ => AuthError::InvalidToken(e.to_string()),
             })
     }
+}
+
+/// The key that verifies what `private_key_pem` signs: its public half.
+///
+/// `DecodingKey::from_rsa_pem` takes a private key's PEM without an error
+/// and then verifies nothing with it, so the public key is worked out here.
+/// Both forms a private key is written in are read: PKCS#8
+/// (`BEGIN PRIVATE KEY`, what `openssl genpkey` and OpenSSL 3's `genrsa`
+/// write) and PKCS#1 (`BEGIN RSA PRIVATE KEY`).
+fn public_half(private_key_pem: &str) -> Result<DecodingKey, AuthError> {
+    let refused = |why: String| {
+        AuthError::InternalError(format!(
+            "Failed to take the public key from the RSA private key: {}. Give the public \
+             key as well (KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM).",
+            why
+        ))
+    };
+
+    let pem = pem::parse(private_key_pem).map_err(|e| refused(e.to_string()))?;
+    let key_pair = match pem.tag() {
+        "PRIVATE KEY" => ring::rsa::KeyPair::from_pkcs8(pem.contents()),
+        "RSA PRIVATE KEY" => ring::rsa::KeyPair::from_der(pem.contents()),
+        other => return Err(refused(format!("it is a `{}`, not a private key", other))),
+    }
+    .map_err(|e| refused(e.to_string()))?;
+
+    // The public key as a DER `RSAPublicKey`, which is what `from_rsa_der` reads
+    Ok(DecodingKey::from_rsa_der(key_pair.public().as_ref()))
 }
 
 #[async_trait]

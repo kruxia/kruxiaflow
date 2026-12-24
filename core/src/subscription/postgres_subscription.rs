@@ -1,10 +1,12 @@
 //! PostgreSQL implementation of the subscription service.
 
+use super::delivery::activity_signaled_event;
 use super::models::{
     ActivitySubscription, ExpiredSubscription, MAX_HELD_SIGNALS, NewSubscription, SignalOutcome,
     SignalRefusal, SignalRequest,
 };
 use super::service::{Result, SubscriptionError, SubscriptionService};
+use crate::events::{Announcer, insert_event};
 use crate::workflow::{OnTimeout, WaitForSignalSettings};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
@@ -15,12 +17,27 @@ use uuid::Uuid;
 /// PostgreSQL-based subscription service
 pub struct PostgresSubscriptionService {
     pool: PgPool,
+    /// Announces each signal event once its transaction commits
+    announcer: Announcer,
 }
 
 impl PostgresSubscriptionService {
     /// Create a new PostgresSubscriptionService
+    ///
+    /// It announces nothing: the orchestrator finds its signal events on its
+    /// poll timer. Production callers attach the process's announcer with
+    /// [`with_announcer`](Self::with_announcer).
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            announcer: Announcer::none(),
+        }
+    }
+
+    /// Wake the orchestrator when a signal's event commits
+    pub fn with_announcer(mut self, announcer: Announcer) -> Self {
+        self.announcer = announcer;
+        self
     }
 }
 
@@ -37,11 +54,16 @@ impl SubscriptionService for PostgresSubscriptionService {
             OnTimeout::Fail => "fail",
         };
 
-        let row = sqlx::query!(
+        // One wait per activity and loop round. The same round's wait, created
+        // again, is the one already open: a pass that opened it can stop before
+        // the workflow's state is saved, and the event that made the activity
+        // ready is then processed again. The open wait keeps its timeout.
+        let inserted = sqlx::query_scalar!(
             r#"
             INSERT INTO activity_event_subscriptions
                 (workflow_id, activity_key, event_name, on_timeout, timeout_at, iteration)
             VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (workflow_id, activity_key) DO NOTHING
             RETURNING id
             "#,
             subscription.workflow_id,
@@ -51,28 +73,49 @@ impl SubscriptionService for PostgresSubscriptionService {
             timeout_at,
             subscription.iteration
         )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.is_unique_violation()
-            {
-                return SubscriptionError::AlreadyExists(
-                    subscription.workflow_id,
-                    subscription.activity_key.clone(),
-                );
-            }
-            SubscriptionError::Database(e)
-        })?;
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(id) = inserted {
+            return Ok(id);
+        }
 
-        Ok(row.id)
+        let same_round = sqlx::query_scalar!(
+            r#"
+            SELECT id
+            FROM activity_event_subscriptions
+            WHERE workflow_id = $1
+              AND activity_key = $2
+              AND iteration IS NOT DISTINCT FROM $3
+            "#,
+            subscription.workflow_id,
+            subscription.activity_key,
+            subscription.iteration
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        same_round.ok_or(SubscriptionError::AlreadyExists(
+            subscription.workflow_id,
+            subscription.activity_key,
+        ))
     }
 
     async fn signal_activity(
         &self,
         request: SignalRequest,
     ) -> Result<Option<ActivitySubscription>> {
-        mark_signaled(&self.pool, &request).await
+        let mut tx = self.pool.begin().await?;
+        let subscription = mark_signaled(&mut *tx, &request).await?;
+        let mut inserted = false;
+        if let Some(subscription) = &subscription {
+            inserted =
+                insert_event(&mut *tx, &activity_signaled_event(subscription, &request)).await?;
+        }
+        tx.commit().await?;
+        if inserted {
+            self.announcer.events();
+        }
+        Ok(subscription)
     }
 
     async fn hold_signal(&self, request: SignalRequest) -> Result<SignalOutcome> {
@@ -81,7 +124,12 @@ impl SubscriptionService for PostgresSubscriptionService {
 
         // The wait may have opened since the caller's signal_activity
         if let Some(subscription) = mark_signaled(&mut *tx, &request).await? {
+            let inserted =
+                insert_event(&mut *tx, &activity_signaled_event(&subscription, &request)).await?;
             tx.commit().await?;
+            if inserted {
+                self.announcer.events();
+            }
             return Ok(SignalOutcome::Signaled(subscription));
         }
 
@@ -252,21 +300,6 @@ impl SubscriptionService for PostgresSubscriptionService {
                 iteration: r.iteration,
             })
             .collect())
-    }
-
-    async fn release_signal(&self, subscription_id: Uuid) -> Result<()> {
-        sqlx::query!(
-            r#"
-            UPDATE activity_event_subscriptions
-            SET signaled_at = NULL, signal_data = NULL
-            WHERE id = $1
-            "#,
-            subscription_id
-        )
-        .execute(&self.pool)
-        .await?;
-
-        Ok(())
     }
 
     async fn delete_subscription(&self, workflow_id: Uuid, activity_key: &str) -> Result<()> {
