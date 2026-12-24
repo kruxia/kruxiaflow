@@ -295,6 +295,27 @@ pub mod tests {
             Ok(())
         }
 
+        async fn complete_with_event(
+            &self,
+            _activity_id: Uuid,
+            _worker_id: &str,
+            _result: ActivityResult,
+            _event: kruxiaflow_core::events::NewWorkflowEvent,
+        ) -> kruxiaflow_core::queue::Result<()> {
+            Ok(())
+        }
+
+        async fn fail_with_event(
+            &self,
+            _activity_id: Uuid,
+            _worker_id: &str,
+            _retryable: bool,
+            _result: ActivityResult,
+            _event: kruxiaflow_core::queue::FailureEvent,
+        ) -> kruxiaflow_core::queue::Result<bool> {
+            Ok(false)
+        }
+
         async fn fail(
             &self,
             _activity_id: Uuid,
@@ -423,12 +444,12 @@ pub mod tests {
             _workflow_id: Uuid,
             _activity_key: &str,
             _filename: &str,
-        ) -> Result<(), StorageError> {
-            Ok(())
+        ) -> Result<bool, StorageError> {
+            Ok(false)
         }
 
-        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<(), StorageError> {
-            Ok(())
+        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<u64, StorageError> {
+            Ok(0)
         }
 
         async fn get_file_reference(
@@ -517,13 +538,6 @@ pub mod tests {
             &self,
             _workflow_id: Uuid,
             _activity_key: &str,
-        ) -> kruxiaflow_core::subscription::Result<()> {
-            Ok(())
-        }
-
-        async fn release_signal(
-            &self,
-            _subscription_id: Uuid,
         ) -> kruxiaflow_core::subscription::Result<()> {
             Ok(())
         }

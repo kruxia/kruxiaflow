@@ -225,9 +225,10 @@ Mistakes in the setting are refused when the workflow is deployed, with a
   wait ends, against what has been spent by then. A step that is not
   budgeted waits and runs whatever has been spent.
 - The wait is a row in PostgreSQL, so it survives restarts, with or without a
-  timeout. Stop and start `kruxiaflow serve` (and any worker), send the
-  signal, and the workflow carries on. A timeout that passes while the server
-  is down takes effect once it is back.
+  timeout, including a stop at the moment the wait begins. Stop and start
+  `kruxiaflow serve` (and any worker), send the signal, and the workflow
+  carries on. A timeout that passes while the server is down takes effect
+  once it is back.
 - A workflow-level `settings.timeout`, if the definition sets one, still
   applies while a step waits.
 - If the workflow ends while a step is still waiting (it is cancelled, or

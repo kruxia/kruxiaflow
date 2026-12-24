@@ -280,19 +280,33 @@ async fn test_delete_file(pool: PgPool) {
         .expect("Failed to upload file");
 
     // Delete file
-    storage
+    let deleted = storage
         .delete_file(workflow_id, activity_key, filename)
         .await
         .expect("Failed to delete file");
+    assert!(deleted, "there was a file to delete");
 
-    // Verify file is gone
+    // Verify file is gone, and its content with it
     let result = storage
         .get_file_metadata(workflow_id, activity_key, filename)
         .await;
 
     assert!(matches!(result, Err(StorageError::FileNotFound(_))));
+    assert_eq!(large_object_count(&pool).await, 0);
 
-    // Cleanup
+    // Asked for again, there is nothing to delete
+    let deleted = storage
+        .delete_file(workflow_id, activity_key, filename)
+        .await
+        .expect("Failed to delete file again");
+    assert!(!deleted);
+}
+
+async fn large_object_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_largeobject_metadata")
+        .fetch_one(pool)
+        .await
+        .expect("Failed to count large objects")
 }
 
 #[sqlx::test(migrations = "../migrations")]
@@ -302,11 +316,12 @@ async fn test_delete_nonexistent_file(pool: PgPool) {
     let activity_key = "test_activity";
     let filename = "nonexistent.txt";
 
-    // Delete non-existent file (should succeed without error)
-    storage
+    // Delete non-existent file (should succeed without error, and say so)
+    let deleted = storage
         .delete_file(workflow_id, activity_key, filename)
         .await
         .expect("Failed to delete non-existent file");
+    assert!(!deleted);
 }
 
 #[sqlx::test(migrations = "../migrations")]
@@ -342,11 +357,37 @@ async fn test_delete_workflow_files(pool: PgPool) {
         .expect("Failed to list files");
     assert_eq!(files.len(), 2);
 
-    // Delete all workflow files
+    // Another workflow's file, which has to stay
+    let other_workflow = Uuid::now_v7();
     storage
+        .upload_file(
+            other_workflow,
+            "activity_0",
+            "keep.txt",
+            Some("text/plain"),
+            create_test_stream(b"keep"),
+        )
+        .await
+        .expect("Failed to upload file");
+
+    // Delete all workflow files
+    let deleted = storage
         .delete_workflow_files(workflow_id)
         .await
         .expect("Failed to delete workflow files");
+    assert_eq!(deleted, 4);
+    assert_eq!(large_object_count(&pool).await, 1);
+    storage
+        .get_file_metadata(other_workflow, "activity_0", "keep.txt")
+        .await
+        .expect("Another workflow's file was deleted");
+
+    // Asked for again, there is nothing to delete
+    let deleted = storage
+        .delete_workflow_files(workflow_id)
+        .await
+        .expect("Failed to delete workflow files again");
+    assert_eq!(deleted, 0);
 
     // Verify all files are gone
     for i in 0..2 {

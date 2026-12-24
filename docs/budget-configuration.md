@@ -19,7 +19,7 @@ Set a total budget limit for the entire workflow in the workflow definition:
 
 ```yaml
 name: content_moderation_pipeline
-description: Multi-step content analysis with budget control
+# Multi-step content analysis with budget control
 
 settings:
   budget:
@@ -176,10 +176,14 @@ runs, it compares the cost recorded so far with the limits:
 If either limit is reached:
 
 - `abort`: the activity is not queued. It fails with
-  `Budget exceeded before execution: ...`, and its dependents are skipped
-  unless a condition picks the failure
-  (`"{{step.status == 'failed'}}"`). A retry that was already requeued is
-  withdrawn.
+  `Budget exceeded before execution: ...`, and the workflow fails with it:
+  nothing more is scheduled. A workflow that names its success
+  (`settings.success`) and can still reach it carries on instead: a
+  dependent whose condition picks the failure
+  (`"{{step.status == 'failed'}}"`) runs, if it is exempt from the budget,
+  and the other dependents are skipped. A retry that was already requeued is
+  withdrawn. The workflow's events record the refusal as an `ActivityFailed`
+  with `error_code: BUDGET_EXCEEDED`, and no `ActivityScheduled`.
 - `continue`: the activity runs.
 
 The action is the one the activity's own `settings.budget` states, otherwise
@@ -353,7 +357,7 @@ Workflow with $1 total budget, abort on exceed:
 
 ```yaml
 name: simple_analysis
-description: Single LLM analysis with budget
+# Single LLM analysis with budget
 
 settings:
   budget:
@@ -383,7 +387,7 @@ Activity with retries and per-activity budget:
 
 ```yaml
 name: retry_with_budget
-description: Retry expensive operation with budget control
+# Retry expensive operation with budget control
 
 activities:
   - key: extract_entities
@@ -416,7 +420,7 @@ Multiple activities with workflow-level budget:
 
 ```yaml
 name: content_pipeline
-description: Multi-step content processing with global budget
+# Multi-step content processing with global budget
 
 settings:
   budget:
@@ -467,7 +471,7 @@ Track costs without enforcement (monitoring):
 
 ```yaml
 name: monitored_pipeline
-description: Track costs but don't enforce limits
+# Track costs but don't enforce limits
 
 settings:
   budget:
@@ -497,7 +501,7 @@ Cost-conscious fallback chain (cheap to expensive):
 
 ```yaml
 name: fallback_with_budget
-description: Try cheap models first, fallback to expensive
+# Try cheap models first, fallback to expensive
 
 settings:
   budget:
@@ -526,6 +530,15 @@ activities:
 - If Ollama unavailable, try Haiku (~$0.002)
 - If Haiku fails, try Sonnet (~$0.01)
 - Abort if total cost across retries exceeds $1.00
+
+**What moves to the next model**: a provider error (unreachable, unknown
+model, rate limit), a model skipped because its estimated cost would exceed
+the budget, and an empty reply (empty or whitespace-only `content`, such as a
+thinking model whose reasoning used up `max_tokens`). When every model fails
+this way, the activity fails and its `retry` settings apply. Fallback covers
+non-streaming steps; a `streaming: true` step uses the first model that
+starts a stream. The tokens of an attempt that failed or came back empty are
+not recorded as a cost row.
 
 ---
 

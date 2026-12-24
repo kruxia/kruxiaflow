@@ -218,25 +218,28 @@ impl WorkflowStorage for PostgresStorage {
         workflow_id: Uuid,
         activity_key: &str,
         filename: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
 
-        match file_rows::delete(&mut tx, workflow_id, activity_key, filename).await? {
+        let location = file_rows::delete(&mut tx, workflow_id, activity_key, filename).await?;
+        match &location {
             Some(StoredLocation::LargeObject(oid)) => {
-                file_rows::unlink_large_object(&mut tx, oid).await?;
+                file_rows::unlink_large_object(&mut tx, *oid).await?;
             }
-            Some(StoredLocation::Object(key)) => warn_unreachable_object(filename, &key),
+            Some(StoredLocation::Object(key)) => warn_unreachable_object(filename, key),
             None => {}
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(location.is_some())
     }
 
-    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<()> {
+    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
 
-        for location in file_rows::delete_workflow(&mut tx, workflow_id).await? {
+        let locations = file_rows::delete_workflow(&mut tx, workflow_id).await?;
+        let deleted = locations.len() as u64;
+        for location in locations {
             match location {
                 StoredLocation::LargeObject(oid) => {
                     file_rows::unlink_large_object(&mut tx, oid).await?;
@@ -248,7 +251,7 @@ impl WorkflowStorage for PostgresStorage {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(deleted)
     }
 
     async fn get_file_reference(

@@ -114,8 +114,7 @@ pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Re
     // Load RSA keys for JWT signing/verification from environment
     let rsa_private_key_pem = std::env::var("KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM").context(
         "KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM environment variable is required. \
-             Generate keys with: openssl genrsa -out private.pem 2048 && \
-             openssl rsa -in private.pem -pubout -out public.pem",
+             Generate one with: openssl genrsa -out private.pem 2048",
     )?;
 
     let rsa_public_key_pem = std::env::var("KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM").ok();
@@ -168,9 +167,11 @@ pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Re
         Arc::new(RedisCache::new(&redis_url, None).context("Failed to connect to Redis")?);
     tracing::info!("Cache service initialized (Redis)");
 
-    // Initialize subscription service (PostgreSQL for MVP)
-    let subscription_service: Arc<dyn SubscriptionService> =
-        Arc::new(PostgresSubscriptionService::new(db_pool.clone()));
+    // Initialize subscription service (PostgreSQL for MVP); it announces the
+    // signal events it writes through the event source's wake
+    let subscription_service: Arc<dyn SubscriptionService> = Arc::new(
+        PostgresSubscriptionService::new(db_pool.clone()).with_announcer(event_source.announcer()),
+    );
     tracing::info!("Subscription service initialized (PostgreSQL)");
 
     // Create application state with configured infrastructure services
@@ -264,6 +265,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_execute_fails_without_database_url() {
+        let _database_url = crate::test_env::EnvVarGuard::new("DATABASE_URL");
         // Test that execute fails when no database URL is provided
         let cmd = ApiCommand {
             port: Some(8080),
@@ -518,6 +520,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_api_config_port_from_env() {
+        let _database_url = crate::test_env::EnvVarGuard::new("DATABASE_URL");
         unsafe {
             std::env::set_var("DATABASE_URL", "postgres://localhost/test");
             std::env::set_var("KRUXIAFLOW_API_PORT", "9090");
@@ -537,6 +540,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_api_config_bind_from_env() {
+        let _database_url = crate::test_env::EnvVarGuard::new("DATABASE_URL");
         unsafe {
             std::env::set_var("DATABASE_URL", "postgres://localhost/test");
             std::env::set_var("KRUXIAFLOW_API_BIND", "127.0.0.1");

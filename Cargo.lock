@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-api"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-core"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1941,20 +1941,45 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-dashboard"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "axum 0.7.9",
 ]
 
 [[package]]
+name = "kruxiaflow-machine-shop"
+version = "0.16.0"
+dependencies = [
+ "axum 0.7.9",
+ "bcrypt",
+ "chrono",
+ "futures",
+ "kruxiaflow-api",
+ "kruxiaflow-core",
+ "kruxiaflow-oauth",
+ "kruxiaflow-std-worker",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kruxiaflow-oauth"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "bcrypt",
  "chrono",
  "jsonwebtoken 9.3.1",
+ "pem",
+ "ring",
  "serde",
  "serde_json",
  "serial_test",
@@ -1968,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-profiling"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1984,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-std-worker"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2022,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-worker"
-version = "0.13.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",

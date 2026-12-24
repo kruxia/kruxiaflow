@@ -1,0 +1,73 @@
+# Jukebox: a request for a record costs more than the coin in the slot, so
+# the jukebox refuses it before it plays, and plays its free house tune
+# instead.
+#
+# The price list puts the record's price in the engine's model catalog
+# (`llm_models`, on the test's own database), since a budget is checked only
+# against a price the catalog knows. The request is an llm_prompt whose
+# cheapest estimate then passes the workflow's budget, so the orchestrator
+# refuses it before it is scheduled and no model is called. The house tune
+# is the request's only dependent: a sibling that is skipped would make the
+# orchestrator look at the workflow again, and schedule the house tune by
+# accident.
+#
+# settings.success says what the night needs: something played, the request
+# or the house tune. So the refused request does not fail the workflow, the
+# house tune runs, and the night ends completed with the request marked
+# failed. Without the setting the refusal would fail the workflow at once
+# and the house tune could never play, so the engine refuses the definition
+# (docs/architecture.md, "How a Workflow Ends").
+name: machine_jukebox
+
+settings:
+  budget:
+    limit: 0.000001
+    action: abort
+  success:
+    any_of: [request, house_tune]
+
+activities:
+  - key: price_list
+    worker: std
+    activity_name: postgres_query
+    parameters:
+      db_url: "{{ SECRET.shop_db_url }}"
+      query: >-
+        WITH provider AS (
+          INSERT INTO llm_providers (name, display_name, supports_completion)
+          VALUES ('anthropic', 'Anthropic', true)
+          ON CONFLICT (name) DO NOTHING
+        )
+        INSERT INTO llm_models (provider, name, display_name,
+                                input_price_per_million, output_price_per_million,
+                                supports_completion)
+        VALUES ('anthropic', 'claude-3-5-sonnet-20241022', 'Claude 3.5 Sonnet',
+                3.00, 15.00, true)
+        ON CONFLICT (provider, name) DO NOTHING
+    outputs:
+      - result
+
+  - key: request
+    worker: std
+    activity_name: llm_prompt
+    parameters:
+      model: anthropic/claude-3-5-sonnet-20241022
+      prompt: "Play the long version."
+      max_tokens: 1000
+    outputs:
+      - result
+    depends_on:
+      - price_list
+
+  - key: house_tune
+    worker: std
+    activity_name: echo
+    parameters:
+      tune: house tune
+      request: "{{ request.status }}"
+    outputs:
+      - echo
+    depends_on:
+      - activity_key: request
+        conditions:
+          - "{{ request.status == 'failed' }}"
