@@ -27,6 +27,7 @@ There are two modes, one test each:
 | `machine_shop_bench` | bench | Runs the machines one at a time, so nothing else is running |
 | `machine_shop_shop`  | shop  | Starts every run of every machine at once, in one engine    |
 
+- **Timeouts:** a card's `timeout_seconds` is for the machine on the bench. In shop mode a run may take 30 seconds longer, because every run starts at once and waits its turn in one engine; on a slow host, such as a CI runner under coverage, that wait is several seconds. The allowance changes only how long the runner waits for a run to end, never what the run must do.
 - **Pick machines:** set `MACHINE_SHOP_ONLY` to a comma-separated list of directory names, such as `MACHINE_SHOP_ONLY=level-crossing`, to run only those.
 - **Scoreboard:** each mode prints one and writes it to `target/tmp/machine-shop/<mode>.md`, with each run's result and footprint, a footprint per machine, and the twins' outcomes in plug mode.
 - **Results file:** each mode also writes `results/<tree>-<mode>-<time>.json` there. They accumulate, so runs on different trees and days can be compared.
@@ -199,7 +200,7 @@ trap:                       # only for a trap
 runs:                       # one or more runs, each with its own input
   - name: lever to the left
     input: { track: left }
-    timeout_seconds: 15     # optional; default 15; covers the whole run
+    timeout_seconds: 15     # optional; default 15; covers the whole run, on the bench
     signals:                # optional; see "Signals" below
       - step: approve
         event: go

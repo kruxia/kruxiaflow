@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next round. Machines can keep state across retries in the test's own
   database, through `{{SECRET.shop_db_url}}`. A trap can name several issues.
   A definition the engine rejects is reported as each of its runs' result,
-  not a crash. Each run writes a results file, and two prototype views of the
+  not a crash. In shop mode a run may take 30 seconds longer than its card's
+  timeout, since every run starts at once and waits its turn in one engine. Each run writes a results file, and two prototype views of the
   results (the Stack and the Shop Floor) are written next to it, to open from
   disk.
 - **The machine shop pulls the plug.** `MACHINE_SHOP_PLUG=on` gives every run

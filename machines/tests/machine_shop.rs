@@ -1263,6 +1263,34 @@ impl Mode {
             Mode::Shop => "shop",
         }
     }
+
+    /// How much longer than its card's timeout a run may take in this mode
+    fn allowance(self) -> Duration {
+        match self {
+            Mode::Bench => Duration::ZERO,
+            Mode::Shop => SHOP_ALLOWANCE,
+        }
+    }
+}
+
+/// In shop mode a run may take this much longer than its card's timeout.
+///
+/// A card's timeout is for the machine on the bench, with the engine to
+/// itself. In shop mode every run of every machine starts at once and shares
+/// one engine, on a pool of five connections, so a run waits its turn
+/// before its first step moves. On a slow host that wait is most of a short
+/// timeout: on a CI runner, under coverage, the simplest machines took 5 to
+/// 9 seconds in shop mode, and the toaster, which waits 4 seconds by design
+/// and has a 10 second timeout, was still running when it passed.
+///
+/// The allowance changes how long the runner waits for a run to end, never
+/// what the run must do: a step's own timeout is the engine's to keep.
+const SHOP_ALLOWANCE: Duration = Duration::from_secs(30);
+
+/// How long the runner waits for a run to end: its card's timeout, plus the
+/// mode's allowance
+fn run_timeout(run: &RunSpec, mode: Mode) -> Duration {
+    Duration::from_secs(run.timeout_seconds) + mode.allowance()
 }
 
 /// A trap's outcome carries every issue the trap names
@@ -1351,7 +1379,13 @@ struct Footprint {
 
 /// What the run did, and everything that differs from the card, as
 /// readable lines
-async fn check(engine: &Engine, id: Uuid, status: &str, spec: &RunSpec) -> Observed {
+async fn check(
+    engine: &Engine,
+    id: Uuid,
+    status: &str,
+    spec: &RunSpec,
+    allowance: Duration,
+) -> Observed {
     let mut problems = Vec::new();
     let settled = is_settled(status);
     if status != spec.expect.status {
@@ -1360,7 +1394,8 @@ async fn check(engine: &Engine, id: Uuid, status: &str, spec: &RunSpec) -> Obser
         } else {
             format!(
                 "workflow still {status} after {}s, expected {}",
-                spec.timeout_seconds, spec.expect.status
+                spec.timeout_seconds + allowance.as_secs(),
+                spec.expect.status
             )
         });
     }
@@ -1536,6 +1571,7 @@ async fn run_one(
     machine: &Machine,
     def: &Result<(String, String), String>,
     run: &RunSpec,
+    mode: Mode,
     sampler: Option<&Sampler>,
 ) -> Row {
     let def = match def {
@@ -1564,12 +1600,12 @@ async fn run_one(
         s.reset();
     }
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(run.timeout_seconds);
+    let deadline = started + run_timeout(run, mode);
     let id = engine.submit(&def.0, &def.1, &input).await;
     let (status, mut problems) = drive(engine, id, run, deadline).await;
     let seconds = started.elapsed().as_secs_f64();
     let peak_connections = sampler.and_then(Sampler::peak);
-    let mut observed = check(engine, id, &status, run).await;
+    let mut observed = check(engine, id, &status, run, mode.allowance()).await;
     problems.append(&mut observed.problems);
     observed.problems = problems;
     let footprint = Footprint {
@@ -1821,7 +1857,7 @@ async fn finish_twin(
     let mut status = status;
     let mut caught_up = false;
     let (mut observed, mut differences) = loop {
-        let observed = check(engine, id, &status, run).await;
+        let observed = check(engine, id, &status, run, Duration::ZERO).await;
         let differences = differences(original, &observed);
         if differences.is_empty() || observed.settled || Instant::now() >= settle_by {
             break (observed, differences);
@@ -2344,7 +2380,7 @@ async fn run_shop(pool: PgPool, mode: Mode) {
             let mut rows = Vec::new();
             for (m, def) in machines.iter().zip(&defs) {
                 for run in &m.card.runs {
-                    rows.push(run_one(&engine, m, def, run, Some(&sampler)).await);
+                    rows.push(run_one(&engine, m, def, run, mode, Some(&sampler)).await);
                 }
             }
             rows
@@ -2355,7 +2391,7 @@ async fn run_shop(pool: PgPool, mode: Mode) {
                 m.card
                     .runs
                     .iter()
-                    .map(move |run| run_one(engine, m, def, run, None))
+                    .map(move |run| run_one(engine, m, def, run, mode, None))
             });
             futures::future::join_all(all).await
         }
@@ -2958,6 +2994,15 @@ fn a_cards_ending_must_follow_the_rules() {
     let err = check(plain, "failed", &[("a", "failed"), ("b", "not_scheduled")]).unwrap_err();
     assert!(err.contains("b not_scheduled"), "{err}");
     assert!(check(plain, "running", &[("a", "completed")]).is_err());
+}
+
+#[test]
+fn a_run_gets_its_cards_timeout_and_shop_mode_an_allowance() {
+    let card: Card = serde_yaml::from_str(CARD_WITHOUT_EDGE).unwrap();
+    let run = &card.runs[0];
+    let on_the_bench = Duration::from_secs(run.timeout_seconds);
+    assert_eq!(run_timeout(run, Mode::Bench), on_the_bench);
+    assert_eq!(run_timeout(run, Mode::Shop), on_the_bench + SHOP_ALLOWANCE);
 }
 
 #[test]
