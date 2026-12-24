@@ -3760,7 +3760,7 @@ async fn timeout_checker_task(
         }
 
         // Check for stale activities (activity-level timeout)
-        if let Err(e) = check_and_reclaim_stale_activities(&activity_queue, &event_source).await {
+        if let Err(e) = check_and_reclaim_stale_activities(&activity_queue).await {
             tracing::error!("Failed to check for stale activities: {}", e);
         }
 
@@ -3874,11 +3874,11 @@ pub async fn check_and_timeout_stuck_workflows(
 ///
 /// Activities that have been running longer than their timeout are either:
 /// - Reset to pending (if retries remain) - workers will pick them up again
-/// - Marked as failed (if retries exhausted) - we emit ActivityFailed event
-async fn check_and_reclaim_stale_activities(
-    activity_queue: &Arc<dyn ActivityQueue>,
-    event_source: &Arc<dyn EventSource>,
-) -> Result<()> {
+/// - Marked as failed (if retries exhausted, or the workflow has ended). The
+///   queue writes the `ActivityFailed` event in the transaction that marks
+///   the row (#85), so there is nothing to publish here: a failure and its
+///   event are both recorded, or the activity is reclaimed again next time.
+async fn check_and_reclaim_stale_activities(activity_queue: &Arc<dyn ActivityQueue>) -> Result<()> {
     // Reclaim up to 100 stale activities per check
     let reclaimed = activity_queue.reclaim_stale_activities(100).await?;
 
@@ -3888,8 +3888,6 @@ async fn check_and_reclaim_stale_activities(
 
     tracing::info!("Reclaimed {} stale activities", reclaimed.len());
 
-    // For activities that were marked as failed, emit ActivityFailed events
-    // so the orchestrator can update workflow state
     for activity in reclaimed {
         match activity.action {
             StaleActivityAction::ResetToPending => {
@@ -3903,40 +3901,13 @@ async fn check_and_reclaim_stale_activities(
                 );
             }
             StaleActivityAction::MarkedFailed => {
-                // Emit ActivityFailed event so orchestrator updates workflow state
-                let failed_event = NewWorkflowEvent {
-                    workflow_id: activity.workflow_id,
-                    event_type: WorkflowEventType::ActivityFailed,
-                    activity_key: Some(activity.activity_key.clone()),
-                    payload: json!({
-                        "error": format!(
-                            "Activity timed out after {} retries (max_retries={})",
-                            activity.retry_count,
-                            activity.max_retries
-                        ),
-                        "error_code": "ACTIVITY_TIMEOUT",
-                        "retry_count": activity.retry_count,
-                        "max_retries": activity.max_retries,
-                        "will_retry": false,
-                        "attempt": activity.retry_count + 1,
-                    }),
-                    iteration: activity.iteration,
-                };
-
-                if let Err(e) = event_source.publish(failed_event).await {
-                    tracing::error!(
-                        workflow_id = %activity.workflow_id,
-                        activity_key = %activity.activity_key,
-                        error = %e,
-                        "Failed to publish ActivityFailed event for timed out activity"
-                    );
-                } else {
-                    tracing::warn!(
-                        workflow_id = %activity.workflow_id,
-                        activity_key = %activity.activity_key,
-                        "Published ActivityFailed event for timed out activity"
-                    );
-                }
+                tracing::warn!(
+                    workflow_id = %activity.workflow_id,
+                    activity_key = %activity.activity_key,
+                    retry_count = activity.retry_count,
+                    max_retries = activity.max_retries,
+                    "Timed out activity failed, with its ActivityFailed event"
+                );
             }
         }
     }
@@ -4561,6 +4532,8 @@ mod tests {
             async fn get_activity_summary(&self, activity_id: Uuid) -> std::result::Result<ActivitySummary, crate::queue::QueueError>;
             async fn complete(&self, activity_id: Uuid, worker_id: &str, result: QueueActivityResult) -> std::result::Result<(), crate::queue::QueueError>;
             async fn fail(&self, activity_id: Uuid, worker_id: &str, retryable: bool, result: QueueActivityResult) -> std::result::Result<bool, crate::queue::QueueError>;
+            async fn complete_with_event(&self, activity_id: Uuid, worker_id: &str, result: QueueActivityResult, event: NewWorkflowEvent) -> std::result::Result<(), crate::queue::QueueError>;
+            async fn fail_with_event(&self, activity_id: Uuid, worker_id: &str, retryable: bool, result: QueueActivityResult, event: crate::queue::FailureEvent) -> std::result::Result<bool, crate::queue::QueueError>;
             async fn heartbeat(&self, activity_id: Uuid, worker_id: &str) -> std::result::Result<(), crate::queue::QueueError>;
             async fn cancel_pending(&self, workflow_id: Uuid, activity_key: &str, iteration: Option<i32>) -> std::result::Result<bool, crate::queue::QueueError>;
             async fn cancel_workflow_pending(&self, workflow_id: Uuid) -> std::result::Result<u64, crate::queue::QueueError>;
@@ -4659,7 +4632,22 @@ mod tests {
 
     // =========================================================================
     // check_and_reclaim_stale_activities tests
+    //
+    // The sweep publishes nothing: the queue writes a timed-out activity's
+    // ActivityFailed event in the transaction that marks its row failed
+    // (core/tests/stale_failure_stop_tests.rs).
     // =========================================================================
+
+    fn stale(action: StaleActivityAction, retry_count: i32, max_retries: i32) -> StaleActivityInfo {
+        StaleActivityInfo {
+            workflow_id: Uuid::now_v7(),
+            activity_key: "step_a".to_string(),
+            iteration: None,
+            action,
+            retry_count,
+            max_retries,
+        }
+    }
 
     #[tokio::test]
     async fn test_reclaim_stale_empty() {
@@ -4669,77 +4657,9 @@ mod tests {
             .times(1)
             .returning(|_| Ok(vec![]));
 
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(0);
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_reclaim_stale_reset_to_pending() {
-        let mut mock_q = MockActivityQ::new();
-        mock_q
-            .expect_reclaim_stale_activities()
-            .times(1)
-            .returning(|_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id: Uuid::now_v7(),
-                    activity_key: "step_a".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::ResetToPending,
-                    retry_count: 1,
-                    max_retries: 3,
-                }])
-            });
-
-        let mut mock_es = MockEventSrc::new();
-        // ResetToPending does NOT publish events
-        mock_es.expect_publish().times(0);
-
-        let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
-
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_reclaim_stale_marked_failed() {
-        let workflow_id = Uuid::now_v7();
-        let mut mock_q = MockActivityQ::new();
-        mock_q
-            .expect_reclaim_stale_activities()
-            .times(1)
-            .returning(move |_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id,
-                    activity_key: "step_b".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::MarkedFailed,
-                    retry_count: 3,
-                    max_retries: 3,
-                }])
-            });
-
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(1).returning(|event| {
-            assert_eq!(event.event_type, WorkflowEventType::ActivityFailed);
-            assert_eq!(event.activity_key, Some("step_b".to_string()));
-            assert_eq!(
-                event.payload["error_code"].as_str().unwrap(),
-                "ACTIVITY_TIMEOUT"
-            );
-            Ok(())
-        });
-
-        let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
-
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
+        let result = check_and_reclaim_stale_activities(&arc_q).await;
         assert!(result.is_ok());
     }
 
@@ -4751,71 +4671,33 @@ mod tests {
             .times(1)
             .returning(|_| {
                 Ok(vec![
-                    StaleActivityInfo {
-                        workflow_id: Uuid::now_v7(),
-                        activity_key: "reset_me".to_string(),
-                        iteration: None,
-                        action: StaleActivityAction::ResetToPending,
-                        retry_count: 1,
-                        max_retries: 3,
-                    },
-                    StaleActivityInfo {
-                        workflow_id: Uuid::now_v7(),
-                        activity_key: "fail_me".to_string(),
-                        iteration: Some(2),
-                        action: StaleActivityAction::MarkedFailed,
-                        retry_count: 5,
-                        max_retries: 5,
-                    },
+                    stale(StaleActivityAction::ResetToPending, 1, 3),
+                    stale(StaleActivityAction::MarkedFailed, 5, 5),
                 ])
             });
 
-        let mut mock_es = MockEventSrc::new();
-        // Only MarkedFailed publishes an event
-        mock_es.expect_publish().times(1).returning(|event| {
-            assert_eq!(event.activity_key, Some("fail_me".to_string()));
-            assert_eq!(event.iteration, Some(2));
-            Ok(())
-        });
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        check_and_reclaim_stale_activities(&arc_q, &arc_es)
-            .await
-            .unwrap();
+        check_and_reclaim_stale_activities(&arc_q).await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_reclaim_stale_publish_error_is_not_fatal() {
+    async fn test_reclaim_stale_queue_error_is_returned() {
         let mut mock_q = MockActivityQ::new();
         mock_q
             .expect_reclaim_stale_activities()
             .times(1)
             .returning(|_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id: Uuid::now_v7(),
-                    activity_key: "step_c".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::MarkedFailed,
-                    retry_count: 3,
-                    max_retries: 3,
-                }])
+                // As when a failure's event could not be written: the
+                // transaction rolled back, and nothing was reclaimed
+                Err(crate::queue::QueueError::DatabaseError(
+                    sqlx::Error::Protocol("event insert failed".to_string()),
+                ))
             });
 
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(1).returning(|_| {
-            Err(crate::events::EventError::Database(sqlx::Error::Protocol(
-                "publish failed".to_string(),
-            )))
-        });
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        // Should not propagate publish error (it's logged but ignored)
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
+        assert!(check_and_reclaim_stale_activities(&arc_q).await.is_err());
     }
 
     // =========================================================================
