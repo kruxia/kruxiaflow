@@ -19,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a stop leaves the step running under its claim, to run again after the
   claim timeout. `ActivityWorkerService::new` no longer takes an event
   source.
+- **An activity failed by its timeout is never recorded without its event**
+  ([#85](https://github.com/kruxia/kruxiaflow/issues/85)). An activity that
+  passed its timeout with no retries left was marked failed on its queue
+  row, and `ActivityFailed` was then published as a separate write. If the
+  engine stopped between the two, or the publish failed (it was only
+  logged), the row was failed with no event: the sweep reads only running
+  rows, so nothing found it again, and its workflow stayed `running` for
+  good. The queue now writes the event in the transaction that marks the
+  row, so a stop leaves the row running and past its timeout, and the next
+  sweep fails it with its event.
+  - **API:** `ActivityQueue::reclaim_stale_activities` writes the event of
+    each activity it marks failed (`StaleActivityInfo::timed_out_event`); a
+    caller publishes nothing for what it returns.
 
 ## [0.15.1] - 2026-12-23
 

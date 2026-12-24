@@ -581,6 +581,8 @@ impl ActivityQueue for PostgresQueue {
         let mut results = Vec::with_capacity(stale_activities.len());
         // Worker types with an activity reset to pending, announced after commit
         let mut requeued_workers = std::collections::BTreeSet::new();
+        // Whether a failure's event was written, announced after commit
+        let mut event_written = false;
 
         for activity in stale_activities {
             let has_retries =
@@ -644,20 +646,28 @@ impl ActivityQueue for PostgresQueue {
                     "Reclaimed stale activity - marked as failed (retries exhausted)"
                 );
 
-                results.push(StaleActivityInfo {
+                let failed = StaleActivityInfo {
                     workflow_id: activity.workflow_id,
                     activity_key: activity.activity_key,
                     iteration: activity.iteration,
                     action: StaleActivityAction::MarkedFailed,
                     retry_count: activity.retry_count,
                     max_retries: activity.max_retries,
-                });
+                };
+                // The failure's event, in the transaction that marks the row:
+                // nothing looks at a failed row again, so a row failed
+                // without its event would leave its workflow running for good
+                event_written |= insert_event(&mut *tx, &failed.timed_out_event()).await?;
+                results.push(failed);
             }
         }
 
         tx.commit().await?;
         for worker in &requeued_workers {
             self.announcer.activity(worker);
+        }
+        if event_written {
+            self.announcer.events();
         }
 
         Ok(results)

@@ -125,9 +125,15 @@ pub trait ActivityQueue: Send + Sync {
     /// This is a background maintenance operation that:
     /// - Finds activities where status='running' AND NOW() > claimed_at + timeout_duration
     /// - If retry_count < max_retries: resets to pending for retry
-    /// - If retry_count >= max_retries: marks as failed
+    /// - If retry_count >= max_retries, or its workflow has ended: marks as
+    ///   failed, and writes its terminal `ActivityFailed` event
+    ///   ([`StaleActivityInfo::timed_out_event`]) in the same transaction, so
+    ///   both are recorded or neither is. An engine that stops partway leaves
+    ///   the activity running and past its timeout, and the next call
+    ///   reclaims it again.
     ///
-    /// Returns information about all reclaimed activities for event emission.
+    /// Returns information about all reclaimed activities. The caller
+    /// publishes nothing for them.
     async fn reclaim_stale_activities(&self, limit: i64) -> Result<Vec<StaleActivityInfo>>;
 
     /// Time until the earliest pending activity for `worker` that is
