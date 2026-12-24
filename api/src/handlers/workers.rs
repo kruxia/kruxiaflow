@@ -93,8 +93,9 @@ pub struct PendingActivity {
     #[schema(example = json!({"card_token": "tok_123", "amount": 100.00}))]
     pub parameters: serde_json::Value,
 
-    /// Activity settings (timeout, retry, etc.)
-    #[schema(example = json!({"timeout": 300, "max_retries": 3}))]
+    /// Activity settings as the definition gives them (`timeout_seconds`,
+    /// `retry`, etc.), with the retry policy the activity is queued with
+    #[schema(example = json!({"timeout_seconds": 300, "retry": {"max_attempts": 4, "strategy": "exponential", "base_seconds": 2, "factor": 2.0, "max_seconds": 300}, "cache": false}))]
     pub settings: Option<serde_json::Value>,
 
     /// Timeout in seconds (extracted from settings for convenience)

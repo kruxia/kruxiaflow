@@ -1384,8 +1384,8 @@ mod tests {
 name: test-submit-get-wf
 activities:
   - key: step1
-    activity_type: std.echo
-    params:
+    activity_name: echo
+    parameters:
       message: hello
 "#;
         use crate::handlers::workflow_definitions::deploy_workflow_definition;

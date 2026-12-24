@@ -1836,7 +1836,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-api"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-core"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-dashboard"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "axum 0.7.9",
 ]
@@ -1971,13 +1971,15 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-oauth"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-trait",
  "bcrypt",
  "chrono",
  "jsonwebtoken 9.3.1",
+ "pem",
+ "ring",
  "serde",
  "serde_json",
  "serial_test",
@@ -1991,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-profiling"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "chrono",
  "clap",
@@ -2007,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-std-worker"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2045,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "kruxiaflow-worker"
-version = "0.13.0"
+version = "0.15.1"
 dependencies = [
  "anyhow",
  "async-trait",
