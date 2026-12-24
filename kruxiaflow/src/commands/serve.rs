@@ -118,7 +118,7 @@ Example: --max-activities 32"
     #[arg(
         long,
         env = "KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM",
-        help = "RSA public key for JWT validation (optional, derived from private key if not provided)"
+        help = "RSA public key for JWT validation (optional: taken from the private key if not provided; if provided, it must be the private key's)"
     )]
     pub oauth_public_key: Option<String>,
 

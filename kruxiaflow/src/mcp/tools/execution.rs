@@ -10,8 +10,7 @@
 /// - submit_workflow: submit a workflow instance for execution, optionally with a
 ///   budget limit (definition must be deployed)
 ///
-/// `cancel_workflow` is intentionally absent: the backend has no cancel endpoint
-/// yet. Re-add the tool when workflow cancellation lands in the engine.
+/// `cancel_workflow` is with the control tools (`control.rs`).
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, schema_utils::CallToolError};
 use rust_mcp_sdk::tool_box;

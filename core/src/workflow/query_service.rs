@@ -113,6 +113,7 @@ impl WorkflowQueryService {
             SELECT id, definition_name, status AS "status: crate::WorkflowStatus",
                    created_at, updated_at,
                    COALESCE(
+                       CASE WHEN status::TEXT = 'cancelled' THEN error_message END,
                        (SELECT a.value->>'error'
                           FROM jsonb_each(activities) AS a
                          WHERE a.value->>'status' = 'failed'

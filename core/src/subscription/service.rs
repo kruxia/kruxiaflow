@@ -61,6 +61,7 @@ pub trait SubscriptionService: Send + Sync {
     -> Result<Option<Value>>;
 
     /// Mark expired subscriptions (past timeout_at, not yet signaled or expired).
+    /// A wait with no timeout has no timeout_at and never expires.
     /// Sets expired_at rather than deleting, so crash recovery can find unprocessed expirations.
     async fn expire_subscriptions(&self, limit: i64) -> Result<Vec<ExpiredSubscription>>;
 

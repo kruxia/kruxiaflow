@@ -27,7 +27,10 @@ impl PostgresSubscriptionService {
 #[async_trait]
 impl SubscriptionService for PostgresSubscriptionService {
     async fn create_subscription(&self, subscription: NewSubscription) -> Result<Uuid> {
-        let timeout_at = Utc::now() + Duration::seconds(subscription.timeout_seconds as i64);
+        // No timeout: no deadline, so the expiry check never picks the wait
+        let timeout_at = subscription
+            .timeout_seconds
+            .map(|seconds| Utc::now() + Duration::seconds(seconds as i64));
         let on_timeout_str = match subscription.on_timeout {
             OnTimeout::Continue => "continue",
             OnTimeout::Skip => "skip",
@@ -103,7 +106,7 @@ impl SubscriptionService for PostgresSubscriptionService {
         let Some(row) = row else {
             return Ok(SignalOutcome::Refused(SignalRefusal::UnknownWorkflow));
         };
-        if matches!(row.status.as_str(), "completed" | "failed") {
+        if matches!(row.status.as_str(), "completed" | "failed" | "cancelled") {
             return Ok(SignalOutcome::Refused(SignalRefusal::WorkflowEnded));
         }
         let wait = row
@@ -396,6 +399,26 @@ pub async fn take_held_signal(
 
 /// Discard every signal still held for a workflow that has ended.
 /// Returns how many were discarded.
+/// Close every wait a workflow that has ended still has open (#70).
+/// Returns how many were closed.
+///
+/// A wait with a timeout would be removed when it expired; one with no
+/// timeout would stay for good, and a signal sent to it would be answered as
+/// delivered although nothing can run. Without the wait, the signal is
+/// refused with `workflow_ended`.
+pub async fn close_waits(
+    conn: &mut PgConnection,
+    workflow_id: Uuid,
+) -> std::result::Result<u64, sqlx::Error> {
+    let result = sqlx::query!(
+        "DELETE FROM activity_event_subscriptions WHERE workflow_id = $1",
+        workflow_id
+    )
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn discard_held_signals(
     conn: &mut PgConnection,
     workflow_id: Uuid,
@@ -463,12 +486,12 @@ mod tests {
             activity_key: "step_1".to_string(),
             event_name: "approval".to_string(),
             on_timeout: OnTimeout::Continue,
-            timeout_seconds: 300,
+            timeout_seconds: Some(300),
             iteration: None,
         };
         assert_eq!(sub.activity_key, "step_1");
         assert_eq!(sub.event_name, "approval");
-        assert_eq!(sub.timeout_seconds, 300);
+        assert_eq!(sub.timeout_seconds, Some(300));
     }
 
     #[test]
@@ -525,7 +548,7 @@ mod tests {
             activity_key: "step_1".to_string(),
             event_name: "signal".to_string(),
             on_timeout: OnTimeout::Fail,
-            timeout_at: Utc::now(),
+            timeout_at: Some(Utc::now()),
             signal_data: Some(json!({"key": "value"})),
             created_at: Utc::now(),
             iteration: None,
@@ -546,7 +569,7 @@ mod tests {
             activity_key: "step_1".to_string(),
             event_name: "signal".to_string(),
             on_timeout: OnTimeout::Continue,
-            timeout_at: Utc::now(),
+            timeout_at: Some(Utc::now()),
             signal_data: None,
             created_at: Utc::now(),
             iteration: None,

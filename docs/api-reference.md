@@ -206,16 +206,38 @@ Content-Type: application/json
         "url": "https://api.payment.com/authorize",
         "method": "POST"
       },
-      "depends_on": [
-        {"key": "validate_card"}
-      ],
-      "outputs": [
-        {"name": "auth_id", "type": "string"}
-      ]
+      "depends_on": ["validate_card"],
+      "outputs": ["auth_id"]
     }
   ]
 }
 ```
+
+A key that a definition does not have is refused with `422`, wherever it is
+written outside an activity's `parameters`: nothing in a definition is
+ignored. The error names the key and the keys that exist, under the place it
+was found:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Validation failed",
+    "details": {
+      "field_errors": {
+        "activity.authorize_payment.settings": [
+          "Unknown key 'timeout' in an activity's settings. The keys it can have are: timeout_seconds, retry, budget, cache, cache_ttl, iteration_limit, delay, scheduled_for, wait_for_signal"
+        ]
+      }
+    }
+  }
+}
+```
+
+A definition has no `description` (make it a comment), `streaming` is set on
+the activity and not under its `settings`, and `version` and `created_at`
+are the server's: leave them out of a definition taken from
+`GET /api/v1/workflow_definitions/:name`.
 
 **Response** (201 Created):
 ```json
@@ -273,6 +295,12 @@ Authorization: Bearer <token>
 {
   "name": "payment_processing",
   "version": "20251105.143022.123456",
+  "settings": {
+    "timeout": 600,
+    "max_retries": 1,
+    "budget": { "limit": "2.50", "action": "abort" },
+    "success": { "all_of": ["capture_payment"] }
+  },
   "activities": [
     {
       "key": "authorize_payment",
@@ -286,6 +314,11 @@ Authorization: Bearer <token>
   "created_at": "2025-11-05T14:30:22.123456Z"
 }
 ```
+
+`settings` are the definition's own, as they were deployed: only what it
+set is there, and a definition with no settings has no `settings` key.
+Without `version` and `created_at`, which are the server's, the response is
+the definition: deploying it again answers `"unchanged": true`.
 
 ---
 
@@ -339,7 +372,7 @@ Authorization: Bearer <token>
 ```
 
 **Query Parameters**:
-- `status` - Filter by workflow status (`created`, `running`, `completed`, `failed`, `paused`)
+- `status` - Filter by workflow status (`created`, `running`, `completed`, `failed`, `paused`, `cancelled`)
 - `definition_name` - Filter by workflow definition
 - `created_after` - ISO 8601 timestamp
 - `created_before` - ISO 8601 timestamp
@@ -405,10 +438,81 @@ Authorization: Bearer <token>
 }
 ```
 
+**Workflow Status Values**: `created`, `running`, `completed`, `failed`, `paused`, `cancelled` (see [Cancel Workflow](#cancel-workflow))
+
 **Activity Status Values**: `not_scheduled`, `waiting` (for a signal, see [Signals](signals.md)), `pending`, `running`, `completed`, `failed`, `skipped`
 
 Each activity's `error` holds the message from its most recent failure; the
 workflow-level `error_message` surfaces a failed activity's error directly.
+
+---
+
+### Cancel Workflow
+
+```http
+POST /api/v1/workflows/:workflow_id/cancel
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+Ends a workflow that has not ended, with the status `cancelled`.
+
+**Request Body** (optional):
+```json
+{
+  "reason": "Draft withdrawn by its author"
+}
+```
+
+- `reason` - Optional, at most 1000 characters. The workflow's
+  `error_message` becomes `Workflow cancelled: <reason>`, or
+  `Workflow cancelled` without one.
+
+A request with no body cancels with no reason.
+
+**Response** (202 Accepted):
+```json
+{
+  "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+  "outcome": "requested",
+  "message": "Cancellation requested"
+}
+```
+
+Cancellation is asynchronous. The request is recorded as a
+`WorkflowCancelled` event, and the orchestrator applies it in order with the
+workflow's other events, normally within milliseconds; read the workflow to
+see its status become `cancelled`. If the workflow completes or fails before
+the request is applied, it keeps that status.
+
+When the cancellation is applied:
+
+- Nothing more is scheduled for the workflow.
+- Queued activities that no worker has claimed are withdrawn, including
+  delayed ones and retries waiting out their backoff.
+- Open signal waits are closed and held signals are discarded. A signal sent
+  afterwards gets `"signaled": false` with the reason `workflow_ended`.
+- Activities that had not started (`not_scheduled`, `waiting`, or queued and
+  withdrawn) become `skipped`.
+- **Activities that are already running are not interrupted.** Each finishes
+  on its own: its outputs and reported cost are recorded, and it shows
+  `pending` until then and `completed` or `failed` afterwards. If one fails
+  after the cancellation it is not retried, and one whose worker never
+  reports is failed when its timeout passes.
+- The workflow's `unique_key` is released, as for a failed workflow: the
+  submission can be made again under the same key.
+
+**Other Responses**:
+
+| Situation                                                   | Status | Body                                                                                                 |
+|-------------------------------------------------------------|--------|------------------------------------------------------------------------------------------------------|
+| The workflow is already cancelled                           | 200    | `{"workflow_id": "...", "outcome": "already_cancelled", "message": "Workflow is already cancelled"}` |
+| No such workflow                                            | 404    | `NOT_FOUND`                                                                                          |
+| The workflow has already completed or failed                | 409    | `CONFLICT`: `Workflow '<id>' has already completed and cannot be cancelled`                          |
+| `reason` too long, or a body that is not the request's JSON | 422    | `VALIDATION_ERROR`, with the field in `details.field_errors`                                         |
+| `workflow_id` is not a UUID                                 | 400    | `Invalid URL: UUID parsing failed: ...` (plain text)                                                 |
+
+Cancelling twice is safe: the second request publishes nothing.
 
 ---
 
@@ -444,7 +548,8 @@ Content-Type: application/json
   version, default: latest at fire time)
 - Exactly one of `cron` / `interval_seconds` - Required. `cron` is standard
   5-field crontab (minute granularity) or 6-field with leading seconds;
-  `timezone` (IANA name, default UTC) applies to cron only
+  `timezone` (IANA name, default UTC) applies to cron only. See
+  [Day of the week](#day-of-the-week) for how the last field is numbered
 - `overlap_policy` - `skip` (default: don't submit while the previous run is
   still active) or `allow`
 - `enabled` - Default true
@@ -472,6 +577,28 @@ Content-Type: application/json
 ```
 
 **Errors**: 400 (invalid cadence, unknown definition), 409 (name exists)
+
+#### Day of the week
+
+A 5-field `cron` is read as crontab reads it. A 6-field one (leading
+seconds), or 7-field (a year at the end), is read as the
+[`cron` crate](https://docs.rs/cron) reads it, which numbers the days of the
+week differently. Names (`MON`, `mon-fri`) mean the same in both, so prefer
+them where an expression may be read by either rule.
+
+| Day of the week | 5-field (crontab)       | 6- or 7-field      |
+|-----------------|-------------------------|--------------------|
+| Numbers         | 0-7: 0 and 7 are Sunday | 1-7: 1 is Sunday   |
+| `1`             | Monday                  | Sunday             |
+| `1-5`           | Monday to Friday        | Sunday to Thursday |
+| `0`             | Sunday                  | refused            |
+| `7`             | Sunday                  | Saturday           |
+| `MON-FRI`       | Monday to Friday        | Monday to Friday   |
+
+In a 5-field expression the day may be a single value, a list (`1,3,5`), a
+range (`1-5`; `5-7` is Friday to Sunday) or a range with a step (`1-5/2`).
+A number above 7 is refused. The day of the week is the day in the schedule's
+`timezone`.
 
 ### List Schedules
 
@@ -548,6 +675,11 @@ Sends a signal to a waiting activity within a workflow. For the
 `wait_for_signal` setting, timeouts, and how the activity reads the data
 (`{{SIGNAL}}`), see [Signals: Human-in-the-Loop Waits](signals.md).
 
+A wait's `timeout_seconds` is optional. A wait declared without it has no
+timeout: it stays open until a signal with its `event_name` arrives, or until
+its workflow ends. Its definition may not give `on_timeout`; one that does is
+refused at deployment with a `422 VALIDATION_ERROR`.
+
 **Request Body**:
 ```json
 {
@@ -567,8 +699,10 @@ Sends a signal to a waiting activity within a workflow. For the
 A wait takes one signal, with or without `data`. Once a signal has been
 accepted, another signal for the same wait gets `"signaled": false` (its
 `data` is not used), and so does a signal for a wait whose timeout has
-already expired. A 500 response means the signal was not taken (the wait is
-still open), so it can be retried.
+already expired. When a workflow ends, the waits it still has open are closed:
+a signal for one gets `"signaled": false` with the reason `workflow_ended`.
+A 500 response means the signal was not taken (the wait is still open), so it
+can be retried.
 
 **Response** (200 OK):
 ```json
@@ -592,7 +726,7 @@ When the activity is not waiting, the signal is not delivered
 | `false` | `not_waiting`      | The activity waits for `event_name`, but not right now; a later signal can succeed |
 | `false` | `unknown_workflow` | No such workflow                                                                   |
 | `false` | `unknown_activity` | The workflow has no activity `activity_key` that waits for `event_name`            |
-| `false` | `workflow_ended`   | The workflow has completed or failed                                               |
+| `false` | `workflow_ended`   | The workflow has completed, failed or been cancelled                               |
 | `false` | `hold_limit`       | The activity already holds 100 signals for `event_name`                            |
 
 **Holding early signals.** A wait declared with `hold_early: true` keeps a
@@ -711,6 +845,45 @@ Upload a file associated with an activity.
   "content_type": "application/pdf"
 }
 ```
+
+### Delete Activity File
+
+```http
+DELETE /api/v1/workflows/:workflow_id/activities/:activity_key/files/:filename
+Authorization: Bearer <token>
+```
+
+Remove a file and its content from storage. Kruxia Flow never removes a workflow's files itself: they are kept until they are deleted with this request or the next one.
+
+**Response**: `204 No Content`
+
+**Error Responses**:
+- `404 Not Found` - There is no such file (also the answer when a delete that succeeded is sent again)
+- `500 Internal Server Error` - The file could not be deleted. It is still there, and the request can be sent again
+
+An output that names the file still names it; a download of it then answers 404.
+
+### Delete Workflow Files
+
+```http
+DELETE /api/v1/workflows/:workflow_id/files
+Authorization: Bearer <token>
+```
+
+Remove every file the workflow's activities wrote. The workflow, its events and its outputs are kept.
+
+**Response** (200 OK):
+```json
+{
+  "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+  "deleted": 3
+}
+```
+
+`deleted` is 0 when the workflow has no files, and when no workflow has the id.
+
+**Error Responses**:
+- `500 Internal Server Error` - The files could not be deleted. They are still there, and the request can be sent again
 
 ---
 
@@ -905,8 +1078,15 @@ Content-Type: application/json
         "amount": 100.00
       },
       "settings": {
-        "timeout": 300,
-        "max_retries": 3
+        "timeout_seconds": 300,
+        "retry": {
+          "max_attempts": 4,
+          "strategy": "exponential",
+          "base_seconds": 2,
+          "factor": 2.0,
+          "max_seconds": 300
+        },
+        "cache": false
       },
       "timeout_seconds": 300,
       "output_definitions": [
@@ -1031,7 +1211,12 @@ Content-Type: application/json
   recorded as one cost row. With `usage`: cost **not covered by the entries**
   (e.g., a paid non-LLM API) — never repeat entry costs here.
 - `usage` - Optional, one entry per LLM call made inside the activity. Each
-  entry becomes an `activity_costs` row that counts against budgets. Per entry:
+  entry becomes an `activity_costs` row that counts against budgets. Once the
+  recorded cost reaches a budget whose action is `abort`, budgeted activities
+  (LLM activities, activities run by a worker other than `std`, and those
+  with `settings.budget`) are no longer scheduled
+  (see [Budget Configuration](budget-configuration.md#budget-enforcement-behavior)).
+  Per entry:
   - `provider`, `model` - Required, matched against the `llm_models` catalog
   - `input_tokens` - Prompt tokens, including cache reads
   - `output_tokens` - Completion tokens
@@ -1093,7 +1278,9 @@ Content-Type: application/json
 - `cost_usd`, `usage` - Optional, same semantics as on completion. A failed
   attempt that made LLM calls still spent the money; it is recorded under the
   failing attempt number **before** any retry is scheduled, so the retry's
-  budget check already sees the spend.
+  budget check already sees the spend: if the activity is budgeted and the
+  spend reaches a budget whose action is `abort`, the retry is withdrawn and
+  the activity fails.
 
 **Response** (200 OK):
 ```json
@@ -1448,10 +1635,13 @@ All endpoints return structured error responses:
 | GET    | /api/v1/workflows                                     | List workflows             |
 | GET    | /api/v1/workflows/:workflow_id                        | Get workflow               |
 | POST   | /api/v1/workflows/:workflow_id/signal                 | Signal an activity         |
+| POST   | /api/v1/workflows/:workflow_id/cancel                 | Cancel workflow            |
 | GET    | /api/v1/workflows/:workflow_id/output                 | Get workflow output        |
 | GET    | /api/v1/workflows/:id/activities/:key/output          | Get activity output        |
 | GET    | /api/v1/workflows/:id/activities/:key/files/:filename | Download activity file     |
 | POST   | /api/v1/workflows/:id/activities/:key/files/:filename | Upload activity file       |
+| DELETE | /api/v1/workflows/:id/activities/:key/files/:filename | Delete activity file       |
+| DELETE | /api/v1/workflows/:workflow_id/files                  | Delete workflow files      |
 | GET    | /api/v1/workflows/:workflow_id/cost                   | Get workflow cost          |
 | GET    | /api/v1/workflows/:workflow_id/cost/history           | Get workflow cost history  |
 | GET    | /api/v1/cost/analytics                                | Get cost analytics         |

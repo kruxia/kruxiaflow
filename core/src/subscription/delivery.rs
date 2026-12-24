@@ -187,7 +187,7 @@ mod tests {
                 activity_key: request.activity_key,
                 event_name: request.event_name,
                 on_timeout: OnTimeout::Fail,
-                timeout_at: chrono::Utc::now(),
+                timeout_at: Some(chrono::Utc::now()),
                 signal_data: request.data,
                 created_at: chrono::Utc::now(),
                 iteration: None,
@@ -303,7 +303,7 @@ mod tests {
             activity_key: "approve".to_string(),
             event_name: "go".to_string(),
             on_timeout: OnTimeout::Fail,
-            timeout_at: chrono::Utc::now(),
+            timeout_at: Some(chrono::Utc::now()),
             signal_data: Some(data.clone()),
             created_at: chrono::Utc::now(),
             // The wait's loop round, which the event must carry (#29)
@@ -395,7 +395,7 @@ mod tests {
                 activity_key: "approve".to_string(),
                 event_name: "go".to_string(),
                 on_timeout: OnTimeout::Fail,
-                timeout_seconds: 300,
+                timeout_seconds: Some(300),
                 iteration: None,
             })
             .await
