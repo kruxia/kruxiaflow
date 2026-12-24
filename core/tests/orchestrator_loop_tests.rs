@@ -583,8 +583,8 @@ async fn test_iteration_budget_accumulation(pool: PgPool) {
                 timeout_seconds: None,
                 retry: None,
                 budget: Some(BudgetSettings {
-                    limit: rust_decimal::Decimal::new(10, 0), // $10 limit
-                    action: BudgetAction::Abort,
+                    limit: Some(rust_decimal::Decimal::new(10, 0)), // $10 limit
+                    action: Some(BudgetAction::Abort),
                 }),
                 cache: false,
                 cache_ttl: None,

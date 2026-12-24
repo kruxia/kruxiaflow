@@ -578,27 +578,27 @@ fn test_workflow_with_multiple_activities_and_relationships() {
 #[test]
 fn test_budget_settings_core_to_dto() {
     let core_budget = workflow::BudgetSettings {
-        limit: Decimal::new(1000, 2), // $10.00
-        action: workflow::BudgetAction::Abort,
+        limit: Some(Decimal::new(1000, 2)), // $10.00
+        action: Some(workflow::BudgetAction::Abort),
     };
 
     let dto_budget: dto::BudgetSettings = core_budget.into();
-    assert_eq!(dto_budget.limit, Decimal::new(1000, 2));
-    assert!(matches!(dto_budget.action, dto::BudgetAction::Abort));
+    assert_eq!(dto_budget.limit, Some(Decimal::new(1000, 2)));
+    assert!(matches!(dto_budget.action, Some(dto::BudgetAction::Abort)));
 }
 
 #[test]
 fn test_budget_settings_dto_to_core() {
     let dto_budget = dto::BudgetSettings {
-        limit: Decimal::new(5000, 2), // $50.00
-        action: dto::BudgetAction::Continue,
+        limit: Some(Decimal::new(5000, 2)), // $50.00
+        action: Some(dto::BudgetAction::Continue),
     };
 
     let core_budget: workflow::BudgetSettings = dto_budget.into();
-    assert_eq!(core_budget.limit, Decimal::new(5000, 2));
+    assert_eq!(core_budget.limit, Some(Decimal::new(5000, 2)));
     assert!(matches!(
         core_budget.action,
-        workflow::BudgetAction::Continue
+        Some(workflow::BudgetAction::Continue)
     ));
 }
 
@@ -741,8 +741,8 @@ fn test_activity_with_budget_settings() {
             timeout_seconds: Some(600),
             retry: None,
             budget: Some(workflow::BudgetSettings {
-                limit: Decimal::new(10000, 2), // $100.00
-                action: workflow::BudgetAction::Abort,
+                limit: Some(Decimal::new(10000, 2)), // $100.00
+                action: Some(workflow::BudgetAction::Abort),
             }),
             cache: false,
             cache_ttl: None,
@@ -764,8 +764,8 @@ fn test_activity_with_budget_settings() {
     let settings = dto_activity.settings.unwrap();
     assert!(settings.budget.is_some());
     let budget = settings.budget.unwrap();
-    assert_eq!(budget.limit, Decimal::new(10000, 2));
-    assert!(matches!(budget.action, dto::BudgetAction::Abort));
+    assert_eq!(budget.limit, Some(Decimal::new(10000, 2)));
+    assert!(matches!(budget.action, Some(dto::BudgetAction::Abort)));
 }
 
 // ============================================================================

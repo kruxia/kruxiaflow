@@ -183,7 +183,10 @@ impl ServerHandler for KruxiaFlowMcpHandler {
             }
 
             // --- Control tools ---
-            "send_workflow_signal" | "list_waiting_workflows" | "invalidate_cache" => {
+            "send_workflow_signal"
+            | "list_waiting_workflows"
+            | "cancel_workflow"
+            | "invalidate_cache" => {
                 let tool = ControlTools::try_from(params).map_err(CallToolError::new)?;
                 match tool {
                     ControlTools::SendWorkflowSignal(ref p) => {
@@ -191,6 +194,9 @@ impl ServerHandler for KruxiaFlowMcpHandler {
                     }
                     ControlTools::ListWaitingWorkflows(ref p) => {
                         control::run_list_waiting_workflows(&self.pool, p).await
+                    }
+                    ControlTools::CancelWorkflow(ref p) => {
+                        control::run_cancel_workflow(&self.pool, &self.announcer, p).await
                     }
                     ControlTools::InvalidateCache(ref p) => {
                         control::run_invalidate_cache(self.cache.as_ref(), p).await

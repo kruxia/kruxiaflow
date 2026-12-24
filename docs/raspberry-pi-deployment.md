@@ -379,7 +379,7 @@ journalctl -u kruxiaflow -f
 | `KRUXIAFLOW_CLIENT_SECRET`                  | (required)                   | OAuth client secret                     |
 | `KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM`      | (required)                   | RSA private key (PEM content)           |
 | `KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM_FILE` | -                            | Path to RSA private key file            |
-| `KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM_FILE`  | -                            | Path to RSA public key file             |
+| `KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM_FILE`  | -                            | Path to RSA public key file (optional)  |
 | `KRUXIAFLOW_ACTIVITY_TIMEOUT`               | `300`                        | Activity timeout (seconds)              |
 | `KRUXIAFLOW_LOG_LEVEL`                      | `info`                       | Log level (trace/debug/info/warn/error) |
 | `KRUXIAFLOW_LOG_FORMAT`                     | `text`                       | Log format (text/json)                  |

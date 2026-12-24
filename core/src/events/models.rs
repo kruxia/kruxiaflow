@@ -105,6 +105,10 @@ pub enum WorkflowEventType {
     ActivityFailed,
     WorkflowCompleted,
     WorkflowFailed,
+    /// A request to cancel the workflow (`WorkflowService::cancel_workflow`).
+    /// The orchestrator ends the workflow as `cancelled` when it processes
+    /// the event, unless the workflow has already completed or failed
+    WorkflowCancelled,
 }
 
 impl std::fmt::Display for WorkflowEventType {
@@ -119,6 +123,7 @@ impl std::fmt::Display for WorkflowEventType {
             WorkflowEventType::ActivityFailed => write!(f, "ActivityFailed"),
             WorkflowEventType::WorkflowCompleted => write!(f, "WorkflowCompleted"),
             WorkflowEventType::WorkflowFailed => write!(f, "WorkflowFailed"),
+            WorkflowEventType::WorkflowCancelled => write!(f, "WorkflowCancelled"),
         }
     }
 }
@@ -133,6 +138,19 @@ pub enum WorkflowStatus {
     Completed,
     Failed,
     Paused,
+    /// Ended by a cancel request. Nothing more is scheduled; activities that
+    /// were already running finish on their own
+    Cancelled,
+}
+
+impl WorkflowStatus {
+    /// Whether the workflow has ended: nothing more is scheduled for it
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+        )
+    }
 }
 
 impl std::fmt::Display for WorkflowStatus {
@@ -143,6 +161,7 @@ impl std::fmt::Display for WorkflowStatus {
             WorkflowStatus::Completed => write!(f, "completed"),
             WorkflowStatus::Failed => write!(f, "failed"),
             WorkflowStatus::Paused => write!(f, "paused"),
+            WorkflowStatus::Cancelled => write!(f, "cancelled"),
         }
     }
 }

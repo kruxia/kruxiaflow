@@ -72,6 +72,8 @@ pub fn public_routes() -> Router<AppState> {
 /// - GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/output - Get activity output
 /// - GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename} - Download file
 /// - POST /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename} - Upload file
+/// - DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename} - Delete file
+/// - DELETE /api/v1/workflows/{workflow_id}/files - Delete all of a workflow's files
 /// - POST /api/v1/workers/poll - Poll for activities
 /// - GET /api/v1/workers/wake - Server-sent wake stream for workers
 /// - POST /api/v1/activities/{activity_id}/heartbeat - Send heartbeat
@@ -114,6 +116,11 @@ pub fn protected_routes() -> Router<AppState> {
             "/api/v1/workflows/:workflow_id/signal",
             post(handlers::signal_activity),
         )
+        // Workflow Cancellation
+        .route(
+            "/api/v1/workflows/:workflow_id/cancel",
+            post(handlers::cancel_workflow),
+        )
         // Recurring Schedules
         .route(
             "/api/v1/schedules",
@@ -146,7 +153,13 @@ pub fn protected_routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/workflows/:workflow_id/activities/:activity_key/files/:filename",
-            get(handlers::download_activity_file).post(handlers::upload_activity_file),
+            get(handlers::download_activity_file)
+                .post(handlers::upload_activity_file)
+                .delete(handlers::delete_activity_file),
+        )
+        .route(
+            "/api/v1/workflows/:workflow_id/files",
+            delete(handlers::delete_workflow_files),
         )
         // LLM Provider Catalog
         .route("/api/v1/llm/providers", get(handlers::list_providers))

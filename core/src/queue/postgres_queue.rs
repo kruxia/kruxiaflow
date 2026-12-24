@@ -649,9 +649,18 @@ impl ActivityQueue for PostgresQueue {
         // We need to handle two cases:
         // 1. Activities with retries remaining -> reset to pending
         // 2. Activities with no retries remaining -> mark as failed
+        // An activity whose workflow has ended (completed, failed or
+        // cancelled) is never run again, whatever retries it has left: it
+        // was left to finish on its own, and it did not.
         let stale_activities = sqlx::query!(
             r#"
-            SELECT id, workflow_id, activity_key, worker, iteration, retry_count, max_retries
+            SELECT id, workflow_id, activity_key, worker, iteration, retry_count, max_retries,
+                   COALESCE(
+                       (SELECT w.status::text IN ('completed', 'failed', 'cancelled')
+                        FROM workflows w
+                        WHERE w.id = activity_queue.workflow_id),
+                       FALSE
+                   ) AS "workflow_ended!"
             FROM activity_queue
             WHERE status = 'running'::activity_status
               AND claimed_at IS NOT NULL
@@ -674,7 +683,8 @@ impl ActivityQueue for PostgresQueue {
         let mut requeued_workers = std::collections::BTreeSet::new();
 
         for activity in stale_activities {
-            let has_retries = activity.retry_count < activity.max_retries;
+            let has_retries =
+                activity.retry_count < activity.max_retries && !activity.workflow_ended;
 
             if has_retries {
                 requeued_workers.insert(activity.worker.clone());

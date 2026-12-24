@@ -35,6 +35,33 @@ pub enum WorkflowServiceError {
 
 pub type WorkflowServiceResult<T> = Result<T, WorkflowServiceError>;
 
+/// What a cancel request did
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The request is published: the workflow becomes `cancelled` when the
+    /// orchestrator processes it
+    Requested,
+    /// The workflow was already cancelled; nothing was published
+    AlreadyCancelled,
+}
+
+/// Why a workflow could not be cancelled
+#[derive(Debug, Error)]
+pub enum CancelWorkflowError {
+    #[error("Workflow '{0}' not found")]
+    NotFound(Uuid),
+
+    /// The workflow has completed or failed: there is nothing left to cancel
+    #[error("Workflow '{workflow_id}' has already {status}")]
+    AlreadyEnded {
+        workflow_id: Uuid,
+        status: WorkflowStatus,
+    },
+
+    #[error("Database error: {0}")]
+    DatabaseError(#[from] sqlx::Error),
+}
+
 /// Created workflow record
 #[derive(Debug, Clone)]
 pub struct CreatedWorkflow {
@@ -121,15 +148,16 @@ impl WorkflowService {
         // Start transaction for atomic workflow + event creation
         let mut tx = self.pool.begin().await?;
 
-        // Check for duplicate unique_key (idempotency). Failed workflows are
-        // excluded: a dead-lettered submission releases its key so it can be
-        // resubmitted (the partial unique index enforces the same rule).
+        // Check for duplicate unique_key (idempotency). Failed and cancelled
+        // workflows are excluded: a dead-lettered or cancelled submission
+        // releases its key so it can be resubmitted (the partial unique index
+        // enforces the same rule).
         if let Some(ref key) = unique_key {
             let existing = sqlx::query!(
                 r#"
                 SELECT id, definition_name, created_at
                 FROM workflows
-                WHERE unique_key = $1 AND status <> 'failed'
+                WHERE unique_key = $1 AND status NOT IN ('failed', 'cancelled')
                 "#,
                 key
             )
@@ -159,7 +187,7 @@ impl WorkflowService {
                 .settings
                 .as_ref()
                 .and_then(|s| s.budget.as_ref())
-                .map(|b| b.limit)
+                .and_then(|b| b.limit)
         });
 
         // The definition's settings.timeout (seconds) fixes the workflow's
@@ -255,6 +283,72 @@ impl WorkflowService {
             status: row.status.to_string(),
             created_at: row.created_at,
         })
+    }
+
+    /// Ask for a workflow to be cancelled.
+    ///
+    /// Publishes `WorkflowCancelled`; the orchestrator ends the workflow when
+    /// it processes the event, in order with the workflow's other events. It
+    /// then schedules nothing more, withdraws queued activities no worker has
+    /// claimed, and closes open signal waits. Activities that are already
+    /// running are not interrupted: they finish on their own, and what they
+    /// report is recorded.
+    ///
+    /// The workflow's status is read here only to answer the caller: a
+    /// workflow that completes or fails between this read and the
+    /// orchestrator's handling of the event keeps that status. The event has
+    /// one slot per workflow, so asking twice publishes once.
+    pub async fn cancel_workflow(
+        &self,
+        workflow_id: Uuid,
+        reason: Option<&str>,
+        requested_by: Option<&str>,
+    ) -> Result<CancelOutcome, CancelWorkflowError> {
+        let status = sqlx::query_scalar!(
+            r#"SELECT status AS "status: WorkflowStatus" FROM workflows WHERE id = $1"#,
+            workflow_id
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(CancelWorkflowError::NotFound(workflow_id))?;
+
+        match status {
+            WorkflowStatus::Cancelled => return Ok(CancelOutcome::AlreadyCancelled),
+            WorkflowStatus::Completed | WorkflowStatus::Failed => {
+                return Err(CancelWorkflowError::AlreadyEnded {
+                    workflow_id,
+                    status,
+                });
+            }
+            WorkflowStatus::Created | WorkflowStatus::Running | WorkflowStatus::Paused => {}
+        }
+
+        let payload = serde_json::json!({
+            "reason": reason,
+            "requested_by": requested_by,
+        });
+        sqlx::query!(
+            r#"
+            INSERT INTO workflow_events (workflow_id, event_type, activity_key, payload)
+            VALUES ($1, $2, NULL, $3)
+            ON CONFLICT (workflow_id, event_type, activity_key, iteration, ((payload->>'attempt'))) DO NOTHING
+            "#,
+            workflow_id,
+            WorkflowEventType::WorkflowCancelled as WorkflowEventType,
+            payload
+        )
+        .execute(&self.pool)
+        .await?;
+        self.announcer.events();
+
+        tracing::info!(
+            workflow_id = %workflow_id,
+            reason = ?reason,
+            requested_by = ?requested_by,
+            "Workflow cancellation requested"
+        );
+
+        Ok(CancelOutcome::Requested)
     }
 
     /// Validate input structure

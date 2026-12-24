@@ -46,7 +46,7 @@ async fn test_create_subscription(pool: PgPool) {
         activity_key: "wait_step".to_string(),
         event_name: "approval".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
 
@@ -66,7 +66,7 @@ async fn test_create_same_wait_again_returns_it(pool: PgPool) {
             activity_key: format!("wait_step_{iteration:?}"),
             event_name: "approval".to_string(),
             on_timeout: OnTimeout::Fail,
-            timeout_seconds: 300,
+            timeout_seconds: Some(300),
             iteration,
         };
 
@@ -87,7 +87,7 @@ async fn test_create_wait_while_another_round_waits_fails(pool: PgPool) {
         activity_key: "wait_step".to_string(),
         event_name: "approval".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: Some(0),
     };
     service.create_subscription(sub.clone()).await.unwrap();
@@ -119,7 +119,7 @@ async fn test_signal_activity_found(pool: PgPool) {
         activity_key: "wait_step".to_string(),
         event_name: "approval".to_string(),
         on_timeout: OnTimeout::Continue,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -169,7 +169,7 @@ async fn test_signal_activity_already_signaled(pool: PgPool) {
         activity_key: "wait_step".to_string(),
         event_name: "go".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -207,7 +207,7 @@ async fn test_get_signal_data(pool: PgPool) {
         activity_key: "wait_step".to_string(),
         event_name: "data_event".to_string(),
         on_timeout: OnTimeout::Skip,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -250,7 +250,7 @@ async fn test_delete_subscription(pool: PgPool) {
         activity_key: "to_delete".to_string(),
         event_name: "event".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -284,7 +284,7 @@ async fn test_expire_subscriptions(pool: PgPool) {
         activity_key: "expiring_step".to_string(),
         event_name: "never_comes".to_string(),
         on_timeout: OnTimeout::Fail,
-        timeout_seconds: 1,
+        timeout_seconds: Some(1),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -312,7 +312,7 @@ async fn test_expire_subscriptions_none_expired(pool: PgPool) {
         activity_key: "long_wait".to_string(),
         event_name: "event".to_string(),
         on_timeout: OnTimeout::Continue,
-        timeout_seconds: 3600,
+        timeout_seconds: Some(3600),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -334,7 +334,7 @@ async fn test_recover_expired(pool: PgPool) {
         activity_key: "recover_step".to_string(),
         event_name: "event".to_string(),
         on_timeout: OnTimeout::Skip,
-        timeout_seconds: 1,
+        timeout_seconds: Some(1),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -368,7 +368,7 @@ async fn test_on_timeout_variants(pool: PgPool) {
         activity_key: "continue_step".to_string(),
         event_name: "event".to_string(),
         on_timeout: OnTimeout::Continue,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub).await.unwrap();
@@ -388,7 +388,7 @@ async fn test_on_timeout_variants(pool: PgPool) {
         activity_key: "skip_step".to_string(),
         event_name: "event".to_string(),
         on_timeout: OnTimeout::Skip,
-        timeout_seconds: 300,
+        timeout_seconds: Some(300),
         iteration: None,
     };
     service.create_subscription(sub2).await.unwrap();
@@ -417,7 +417,7 @@ async fn test_subscription_iteration_round_trip(pool: PgPool) {
         activity_key: key.to_string(),
         event_name: "go".to_string(),
         on_timeout: OnTimeout::Continue,
-        timeout_seconds,
+        timeout_seconds: Some(timeout_seconds),
         iteration: Some(2),
     };
     service

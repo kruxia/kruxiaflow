@@ -57,16 +57,21 @@ pub trait WorkflowStorage: Send + Sync {
     /// List all files for an activity
     async fn list_files(&self, workflow_id: Uuid, activity_key: &str) -> Result<Vec<FileMetadata>>;
 
-    /// Delete a specific file
+    /// Delete a specific file. Returns whether there was one: deleting a
+    /// file that does not exist is not an error.
+    ///
+    /// On an error the call can be made again: whatever was not removed is
+    /// still listed.
     async fn delete_file(
         &self,
         workflow_id: Uuid,
         activity_key: &str,
         filename: &str,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
-    /// Delete all files for a workflow (cleanup)
-    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<()>;
+    /// Delete all of a workflow's files, whichever activity wrote them.
+    /// Returns how many there were. On an error, as for `delete_file`.
+    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<u64>;
 
     /// Get a file reference (path or URL) for activity consumption
     /// This returns a reference that the activity can use to access the file

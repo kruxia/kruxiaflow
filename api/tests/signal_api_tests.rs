@@ -152,7 +152,7 @@ impl Api {
                 activity_key: "approve".to_string(),
                 event_name: "go".to_string(),
                 on_timeout: OnTimeout::Fail,
-                timeout_seconds,
+                timeout_seconds: Some(timeout_seconds),
                 iteration: None,
             })
             .await
