@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `benchmarks/docker-compose.yml` starts Kruxia Flow's PostgreSQL with
   `max_connections=300`, as the repository's `docker-compose.yml` does. A
   benchmark pass of 0.16.0 failed on the default of 100.
+- **Ollama replies cut off at `max_tokens` report `MaxTokens` (#73).** The
+  Ollama provider reported every finished reply as `Stop`. It now reads
+  Ollama's `done_reason`, so a reply that hit `num_predict`
+  (`done_reason: "length"`) has `finish_reason: MaxTokens`, the same as a
+  truncated reply from Anthropic, OpenAI or Google. A workflow can check
+  `{{ step.result.finish_reason }}` to catch a truncated rewrite or summary.
+  Responses without `done_reason` (older Ollama versions) still count as
+  `Stop`.
 
 ## [0.16.0] - 2026-12-23
 
