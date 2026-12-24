@@ -32,6 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **API:** `ActivityQueue::reclaim_stale_activities` writes the event of
     each activity it marks failed (`StaleActivityInfo::timed_out_event`); a
     caller publishes nothing for what it returns.
+- **A signal is never taken without its event**
+  ([#56](https://github.com/kruxia/kruxiaflow/issues/56)). Signaling a
+  waiting step marked its wait signaled, then published `ActivitySignaled`
+  as a separate write. If the engine stopped between the two, the wait
+  stayed signaled with no event: the step waited for good, and every later
+  signal was refused with "No waiting activity found". Both now commit in
+  one transaction, so a stop leaves the wait open for the signal to be sent
+  again. `deliver_signal` no longer takes an event source, and
+  `SubscriptionService::release_signal`, which undid a mark after a failed
+  publish, is gone.
 
 ## [0.15.1] - 2026-12-23
 

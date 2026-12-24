@@ -161,10 +161,6 @@ impl SubscriptionService for NoNewSubscriptions {
         self.0.hold_signal(request).await
     }
 
-    async fn release_signal(&self, subscription_id: Uuid) -> Result<(), SubscriptionError> {
-        self.0.release_signal(subscription_id).await
-    }
-
     async fn get_signal_data(
         &self,
         workflow_id: Uuid,
