@@ -231,6 +231,7 @@ pub async fn execute(mut cmd: WorkerCommand, database_url: String) -> Result<()>
         .map_err(|e| anyhow::anyhow!("Failed to connect to database: {}", e))?;
 
     tracing::info!("Database connection established");
+    crate::db_limits::warn_if_pool_exceeds_server(&pool, 0).await;
 
     // Create workflow storage for artifact access
     let workflow_storage = cmd.storage.create_storage(pool.clone())?;

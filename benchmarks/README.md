@@ -286,6 +286,9 @@ this is the most it had needed). Highest count per stack:
   average was 2-10 during these runs), and no cause was looked for. It is a
   reason to measure it properly, and to give the benchmark's PostgreSQL room
   (`max_connections`) or the pool a lower maximum, as #68 proposes.
+- **Since this session `docker-compose.yml` starts Kruxia Flow's PostgreSQL
+  with `max_connections=300`**, so a burst can no longer fail a pass. These
+  results were taken without it.
 
 Raw results are in `results/2026-12-23-v0.16.0-temporal-1.33/` (not in
 version control).

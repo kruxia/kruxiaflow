@@ -8,6 +8,7 @@ use tikv_jemallocator::Jemalloc;
 mod commands;
 mod config;
 mod credentials;
+mod db_limits;
 mod llm_catalog;
 mod logging;
 mod signals;

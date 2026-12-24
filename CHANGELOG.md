@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A pool larger than PostgreSQL allows is reported at startup (#68).**
+  With its defaults, `kruxiaflow serve` may open 101 database connections (a
+  pool of 100 and one for commit notifications) and `api` 201, against the 100
+  that a default PostgreSQL accepts. Nothing showed until load made the pool
+  grow; then PostgreSQL refused the connections past its limit and requests
+  failed with `pool timed out while waiting for an open connection`. `serve`,
+  `api`, `orchestrator` and `worker` now read the server's limits as they
+  start (`max_connections` less the reserved connections, and the role's and
+  the database's `CONNECTION LIMIT`) and log a warning that says how many
+  connections the process can open, how many the server allows its role, and
+  what to set `KRUXIAFLOW_DB_MAX_CONNECTIONS` to. The process starts as
+  before; the defaults are unchanged.
+- **The benchmark stack gives PostgreSQL room for the pools.**
+  `benchmarks/docker-compose.yml` starts Kruxia Flow's PostgreSQL with
+  `max_connections=300`, as the repository's `docker-compose.yml` does. A
+  benchmark pass of 0.16.0 failed on the default of 100.
 - **Ollama replies cut off at `max_tokens` report `MaxTokens` (#73).** The
   Ollama provider reported every finished reply as `Stop`. It now reads
   Ollama's `done_reason`, so a reply that hit `num_predict`

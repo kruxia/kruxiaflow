@@ -1,0 +1,68 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT current_user::text AS \"role!\",\n                   current_database()::text AS \"database!\",\n                   r.rolsuper AS \"superuser!\",\n                   current_setting('max_connections')::int AS \"max_connections!\",\n                   current_setting('superuser_reserved_connections')::int\n                       AS \"superuser_reserved!\",\n                   coalesce(current_setting('reserved_connections', true)::int, 0)\n                       AS \"reserved!\",\n                   coalesce(\n                       pg_has_role(\n                           current_user,\n                           to_regrole('pg_use_reserved_connections'),\n                           'MEMBER'\n                       ),\n                       false\n                   ) AS \"may_use_reserved!\",\n                   r.rolconnlimit AS \"role_limit!\",\n                   d.datconnlimit AS \"database_limit!\"\n            FROM pg_roles r, pg_database d\n            WHERE r.rolname = current_user\n              AND d.datname = current_database()\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "database!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "superuser!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 3,
+        "name": "max_connections!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "superuser_reserved!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "reserved!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 6,
+        "name": "may_use_reserved!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 7,
+        "name": "role_limit!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "database_limit!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      null,
+      null,
+      null,
+      null,
+      true,
+      false
+    ]
+  },
+  "hash": "9253fa8cc878c56726a63506fb7e9ba09d98abc83c6ac3898445a6edabce9af0"
+}
