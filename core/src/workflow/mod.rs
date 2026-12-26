@@ -4,13 +4,14 @@ pub mod outputs;
 pub mod query_service;
 pub mod repository;
 pub mod service;
+mod success;
 pub mod template;
 
 pub use definition::{
     ActivityDefinition, ActivityRelationship, ActivitySettings, BackoffStrategy, BudgetAction,
     BudgetSettings, OnTimeout, RetryPolicy, RetrySettings, StreamingConfig, StreamingOptions,
-    ValidationError, ValidationErrors, WaitForSignalSettings, WorkflowDefinition, WorkflowSettings,
-    apply_duration, parse_scheduled_for,
+    SuccessSettings, ValidationError, ValidationErrors, WaitForSignalSettings, WorkflowDefinition,
+    WorkflowSettings, apply_duration, parse_scheduled_for,
 };
 
 pub use output_query_service::{

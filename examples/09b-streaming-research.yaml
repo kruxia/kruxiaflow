@@ -1,5 +1,5 @@
 name: streaming_research_workflow
-description: Research assistant with streaming analysis output
+# Research assistant with streaming analysis output
 
 # This workflow demonstrates:
 # - Selective streaming: only the final analysis streams tokens

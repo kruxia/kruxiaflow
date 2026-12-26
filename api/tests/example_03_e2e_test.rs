@@ -201,7 +201,7 @@ async fn test_example_03_parallel_document_processing(pool: PgPool) {
     let workflow_yaml = format!(
         r#"
 name: process_documents
-description: Fetch multiple documents in parallel, process each, and aggregate results
+# Fetch multiple documents in parallel, process each, and aggregate results
 
 activities:
   - key: fetch_doc1

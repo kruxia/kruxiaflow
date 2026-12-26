@@ -40,7 +40,7 @@
 #    - Sends notification with metadata (chunks indexed, cost, source)
 
 name: rag_index_builder
-description: Build a vector search index by embedding document chunks and storing them in PostgreSQL with pgvector
+# Build a vector search index by embedding document chunks and storing them in PostgreSQL with pgvector
 
 activities:
   # Step 1: Generate embeddings for all document chunks in batch

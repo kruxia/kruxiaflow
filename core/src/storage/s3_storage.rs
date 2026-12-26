@@ -29,6 +29,7 @@ use object_store::{
     WriteMultipart,
 };
 use sqlx::PgPool;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -350,37 +351,71 @@ impl WorkflowStorage for S3Storage {
         workflow_id: Uuid,
         activity_key: &str,
         filename: &str,
-    ) -> Result<()> {
-        // Remove the row first: a failed object delete then leaves an
-        // unreferenced object (storage cost) rather than a row pointing at a
-        // missing object (a broken file).
+    ) -> Result<bool> {
+        // The object is deleted before its row. If the object store refuses,
+        // the row is still there and the delete can be asked for again
+        // (#64): the other order would leave an object that nothing names
+        // any more, and that no request could remove. If the row's removal
+        // fails after the object is gone, the row names a missing object
+        // until the delete is asked for again, which then succeeds (a
+        // missing object counts as deleted).
+        //
+        // No transaction is open while the object store is called: it can
+        // retry for minutes, and would hold a connection for as long.
+        let seen = file_rows::location(&self.pool, workflow_id, activity_key, filename).await?;
+        if let Some(StoredLocation::Object(key)) = &seen {
+            self.delete_objects(vec![key.clone()]).await?;
+        }
+
         let mut tx = self.pool.begin().await?;
         let location = file_rows::delete(&mut tx, workflow_id, activity_key, filename).await?;
-        if let Some(StoredLocation::LargeObject(oid)) = location {
-            file_rows::unlink_large_object(&mut tx, oid).await?;
+        if let Some(StoredLocation::LargeObject(oid)) = &location {
+            file_rows::unlink_large_object(&mut tx, *oid).await?;
         }
         tx.commit().await?;
 
-        match location {
-            Some(StoredLocation::Object(key)) => self.delete_objects(vec![key]).await,
-            _ => Ok(()),
+        // The file was uploaded again in between: the row removed named a
+        // new object
+        if let Some(StoredLocation::Object(key)) = &location
+            && seen.as_ref() != location.as_ref()
+        {
+            self.delete_objects(vec![key.clone()]).await?;
         }
+
+        Ok(seen.is_some() || location.is_some())
     }
 
-    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<()> {
+    async fn delete_workflow_files(&self, workflow_id: Uuid) -> Result<u64> {
+        // Objects first, then the rows, and no transaction open meanwhile:
+        // see `delete_file`
+        let seen: HashSet<String> = file_rows::workflow_locations(&self.pool, workflow_id)
+            .await?
+            .into_iter()
+            .filter_map(|location| match location {
+                StoredLocation::Object(key) => Some(key),
+                StoredLocation::LargeObject(_) => None,
+            })
+            .collect();
+        self.delete_objects(seen.iter().cloned().collect()).await?;
+
         let mut tx = self.pool.begin().await?;
-        let mut keys = Vec::new();
-        for location in file_rows::delete_workflow(&mut tx, workflow_id).await? {
+        let locations = file_rows::delete_workflow(&mut tx, workflow_id).await?;
+        let deleted = locations.len() as u64;
+        // Objects of files uploaded in between
+        let mut later = Vec::new();
+        for location in locations {
             match location {
                 StoredLocation::LargeObject(oid) => {
                     file_rows::unlink_large_object(&mut tx, oid).await?;
                 }
-                StoredLocation::Object(key) => keys.push(key),
+                StoredLocation::Object(key) if seen.contains(&key) => {}
+                StoredLocation::Object(key) => later.push(key),
             }
         }
         tx.commit().await?;
+        self.delete_objects(later).await?;
 
-        self.delete_objects(keys).await
+        Ok(deleted)
     }
 
     async fn get_file_reference(

@@ -498,6 +498,19 @@ resources:
 3. Wait for model download to complete
 4. Check model cache expiry (5-minute cache)
 
+### Truncated Replies
+
+When a reply stops at `max_tokens` (Ollama's `num_predict`), the step's
+`result.finish_reason` is `MaxTokens`, as it is for the cloud providers. A
+step that needs the whole reply can say so in its dependency; it is then
+skipped when the reply was cut off:
+
+```yaml
+depends_on:
+  - activity_key: rewrite
+    conditions: ["{{ rewrite.status == 'completed' and rewrite.result.finish_reason != 'MaxTokens' }}"]
+```
+
 ### Out of Memory
 
 **Symptom**: Ollama crashes or slow inference

@@ -171,8 +171,9 @@ pub struct AuthConfig {
     /// RSA private key (PEM format) for JWT signing
     pub rsa_private_key_pem: String,
 
-    /// RSA public key (PEM format) for JWT verification
-    /// If not provided, will attempt to derive from private key (may not work with all key formats)
+    /// RSA public key (PEM format) for JWT verification. If not provided,
+    /// the private key's own public half is used. If provided, it must be
+    /// that key: the service refuses to start with a pair that does not match.
     pub rsa_public_key_pem: Option<String>,
 
     /// JWT issuer
