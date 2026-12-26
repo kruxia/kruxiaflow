@@ -41,6 +41,8 @@ impl<'de> Deserialize<'de> for ActivityOutputDefinition {
         #[serde(untagged)]
         enum OutputDefHelper {
             String(String),
+            // Its keys are also listed in the definition's OUTPUT_KEYS: a
+            // key added here and not there is refused in a definition's source
             Object {
                 name: String,
                 #[serde(default)]

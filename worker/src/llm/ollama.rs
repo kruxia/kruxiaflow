@@ -21,6 +21,19 @@ impl OllamaProvider {
     }
 }
 
+/// Map Ollama's `done` / `done_reason` to a finish reason. `done_reason` is
+/// `"length"` when the reply hit `num_predict`; a response without it (older
+/// Ollama) that is `done` counts as a stop.
+fn ollama_finish_reason(response: &serde_json::Value) -> FinishReason {
+    if !response["done"].as_bool().unwrap_or(false) {
+        return FinishReason::Error;
+    }
+    match response["done_reason"].as_str() {
+        Some("length") => FinishReason::MaxTokens,
+        _ => FinishReason::Stop,
+    }
+}
+
 #[async_trait]
 impl LLMProvider for OllamaProvider {
     fn name(&self) -> &str {
@@ -101,12 +114,7 @@ impl LLMProvider for OllamaProvider {
             cached_tokens: None,
         };
 
-        // Ollama doesn't provide a finish_reason, assume Stop if done
-        let finish_reason = if response_json["done"].as_bool().unwrap_or(false) {
-            FinishReason::Stop
-        } else {
-            FinishReason::Error
-        };
+        let finish_reason = ollama_finish_reason(&response_json);
 
         Ok(PromptResponse {
             content,
@@ -259,6 +267,45 @@ mod tests {
         assert_eq!(response.usage.total_tokens, 18);
         assert!(response.usage.cached_tokens.is_none());
         assert!(matches!(response.finish_reason, FinishReason::Stop));
+    }
+
+    #[tokio::test]
+    async fn test_a_reply_cut_off_at_max_tokens_reports_max_tokens() {
+        let mock_server = MockServer::start().await;
+
+        // What Ollama returns when the reply reaches num_predict
+        let mock_response = json!({
+            "model": "llama2",
+            "created_at": "2023-08-04T19:22:45.499127Z",
+            "response": "Once upon a time, in a",
+            "done": true,
+            "done_reason": "length",
+            "prompt_eval_count": 10,
+            "eval_count": 7
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/api/generate"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mock_response))
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+
+        let request = PromptRequest {
+            model: "llama2".to_string(),
+            prompt: "Tell me a story".to_string(),
+            system_prompt: None,
+            max_tokens: Some(7),
+            temperature: None,
+            top_p: None,
+            stop_sequences: None,
+        };
+
+        let response = provider.prompt(&request).await.unwrap();
+
+        assert_eq!(response.content, "Once upon a time, in a");
+        assert!(matches!(response.finish_reason, FinishReason::MaxTokens));
     }
 
     #[tokio::test]
@@ -476,5 +523,23 @@ mod tests {
         if let Err(e) = result {
             assert!(e.to_string().contains("Streaming support is post-MVP"));
         }
+    }
+
+    #[test]
+    fn test_finish_reason_from_done_reason() {
+        let reason = |v: serde_json::Value| ollama_finish_reason(&v);
+        assert!(matches!(
+            reason(json!({"done": true, "done_reason": "length"})),
+            FinishReason::MaxTokens
+        ));
+        assert!(matches!(
+            reason(json!({"done": true, "done_reason": "stop"})),
+            FinishReason::Stop
+        ));
+        assert!(matches!(reason(json!({"done": true})), FinishReason::Stop));
+        assert!(matches!(
+            reason(json!({"done": false, "done_reason": "length"})),
+            FinishReason::Error
+        ));
     }
 }

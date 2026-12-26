@@ -3,7 +3,8 @@
 //! Handlers for activity output retrieval, file download, and file upload endpoints.
 
 use crate::dto::{
-    GetActivityOutputResponse, GetWorkflowOutputResponse, UploadActivityFileResponse,
+    DeleteWorkflowFilesResponse, GetActivityOutputResponse, GetWorkflowOutputResponse,
+    UploadActivityFileResponse,
 };
 use crate::error::{ApiResult, AppError};
 use crate::middleware::auth::ValidatedClaims;
@@ -391,6 +392,121 @@ pub async fn upload_activity_file(
         .into_response())
 }
 
+/// Delete activity file
+///
+/// Endpoint: DELETE /api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}
+///
+/// Removes the file and its content from workflow storage. Kruxia Flow never
+/// removes a workflow's files itself: they are kept until they are deleted
+/// here or with the workflow's other files (#64). An output that names the
+/// file still names it, and the file is then not found.
+///
+/// Returns 204 when the file was deleted and 404 if there was none, so a
+/// delete that is sent again after it succeeded answers 404.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}",
+    tag = "Outputs",
+    params(
+        ("workflow_id" = Uuid, Path, description = "Workflow ID"),
+        ("activity_key" = String, Path, description = "Activity key"),
+        ("filename" = String, Path, description = "Filename")
+    ),
+    responses(
+        (status = 204, description = "File deleted"),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "File not found"),
+        (status = 500, description = "The file could not be deleted; it is still there, and the request can be sent again")
+    ),
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+#[tracing::instrument(
+    skip(state, claims),
+    fields(
+        workflow_id = %workflow_id,
+        activity_key = %activity_key,
+        filename = %filename,
+        user = %claims.subject()
+    )
+)]
+pub async fn delete_activity_file(
+    State(state): State<AppState>,
+    Extension(claims): Extension<ValidatedClaims>,
+    Path((workflow_id, activity_key, filename)): Path<(Uuid, String, String)>,
+) -> Result<StatusCode, AppError> {
+    let deleted = state
+        .workflow_storage
+        .delete_file(workflow_id, &activity_key, &filename)
+        .await
+        .map_err(|e| {
+            tracing::error!("Storage error deleting file: {:?}", e);
+            AppError::InternalError(anyhow::anyhow!(e))
+        })?;
+
+    if !deleted {
+        return Err(AppError::NotFound(format!("File '{}' not found", filename)));
+    }
+
+    tracing::info!(
+        workflow_id = %workflow_id,
+        activity_key = %activity_key,
+        filename = %filename,
+        "File deleted"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete all of a workflow's files
+///
+/// Endpoint: DELETE /api/v1/workflows/{workflow_id}/files
+///
+/// Removes every file the workflow's activities wrote, with its content, and
+/// says how many there were. The workflow itself, its events and its outputs
+/// are kept. A workflow with no files, or an id no workflow has, answers 200
+/// with `deleted: 0`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workflows/{workflow_id}/files",
+    tag = "Outputs",
+    params(
+        ("workflow_id" = Uuid, Path, description = "Workflow ID")
+    ),
+    responses(
+        (status = 200, description = "The workflow's files were deleted", body = DeleteWorkflowFilesResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 500, description = "The files could not be deleted; they are still there, and the request can be sent again")
+    ),
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+#[tracing::instrument(
+    skip(state, claims),
+    fields(workflow_id = %workflow_id, user = %claims.subject())
+)]
+pub async fn delete_workflow_files(
+    State(state): State<AppState>,
+    Extension(claims): Extension<ValidatedClaims>,
+    Path(workflow_id): Path<Uuid>,
+) -> ApiResult<Json<DeleteWorkflowFilesResponse>> {
+    let deleted = state
+        .workflow_storage
+        .delete_workflow_files(workflow_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Storage error deleting workflow files: {:?}", e);
+            AppError::InternalError(anyhow::anyhow!(e))
+        })?;
+
+    tracing::info!(workflow_id = %workflow_id, deleted, "Workflow files deleted");
+    Ok(Json(DeleteWorkflowFilesResponse {
+        workflow_id,
+        deleted,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,12 +699,12 @@ mod tests {
             _workflow_id: Uuid,
             _activity_key: &str,
             _filename: &str,
-        ) -> Result<(), StorageError> {
-            Ok(())
+        ) -> Result<bool, StorageError> {
+            Err(StorageError::IoError(std::io::Error::other("refused")))
         }
 
-        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<(), StorageError> {
-            Ok(())
+        async fn delete_workflow_files(&self, _workflow_id: Uuid) -> Result<u64, StorageError> {
+            Err(StorageError::IoError(std::io::Error::other("refused")))
         }
 
         async fn get_file_reference(
@@ -647,5 +763,49 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_file_that_is_not_there(pool: PgPool) {
+        // MockWorkflowStorage has no files
+        let state = setup_test_state(pool);
+
+        let result = delete_activity_file(
+            State(state),
+            Extension(test_claims()),
+            Path((
+                Uuid::now_v7(),
+                "step1".to_string(),
+                "missing.txt".to_string(),
+            )),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::NotFound(_))));
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_file_storage_error(pool: PgPool) {
+        let state = setup_error_storage_state(pool);
+
+        let result = delete_activity_file(
+            State(state),
+            Extension(test_claims()),
+            Path((Uuid::now_v7(), "step1".to_string(), "test.txt".to_string())),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AppError::InternalError(_))));
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn test_delete_workflow_files_storage_error(pool: PgPool) {
+        let state = setup_error_storage_state(pool);
+
+        let result =
+            delete_workflow_files(State(state), Extension(test_claims()), Path(Uuid::now_v7()))
+                .await;
+
+        assert!(matches!(result, Err(AppError::InternalError(_))));
     }
 }

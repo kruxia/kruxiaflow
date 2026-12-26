@@ -11,7 +11,7 @@ pub use backoff::{AdaptiveBackoff, ConsumerPacing};
 pub use config::OrchestratorConfig;
 pub use dependency_evaluator::{
     build_condition_context, evaluate_condition, find_ready_activities, find_skipped_activities,
-    is_workflow_complete, is_workflow_failed,
+    is_success_met, is_workflow_complete, is_workflow_failed, success_out_of_reach,
 };
 pub use error::{OrchestratorError, Result};
 pub use orchestrator::run_orchestrator;

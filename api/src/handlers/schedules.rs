@@ -18,7 +18,10 @@ use uuid::Uuid;
 ///
 /// Exactly one of `cron` / `interval_seconds` is required. `cron` is standard
 /// 5-field crontab (minute granularity) or 6-field with leading seconds,
-/// evaluated in `timezone` (IANA name, default UTC).
+/// evaluated in `timezone` (IANA name, default UTC). In a 5-field expression
+/// the day of the week is crontab's: 0 and 7 are Sunday, 1 is Monday. In a
+/// 6-field one it is numbered from 1 for Sunday to 7 for Saturday. Names
+/// (`MON-FRI`) mean the same in both.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateScheduleRequest {
     /// Unique schedule name; also part of each run's unique_key
@@ -39,7 +42,9 @@ pub struct CreateScheduleRequest {
     #[schema(example = json!({}))]
     pub input: Option<serde_json::Value>,
 
-    /// Crontab expression (5-field, or 6-field with leading seconds)
+    /// Crontab expression (5-field, or 6-field with leading seconds). Day of
+    /// the week: 0 or 7 is Sunday in a 5-field expression, 1 is Sunday in a
+    /// 6-field one
     #[serde(default)]
     #[schema(example = "*/2 * * * *")]
     pub cron: Option<String>,

@@ -1,5 +1,5 @@
 name: research_assistant_openai
-description: Ask LLM question with OpenAI-only fallback chain (budget-aware)
+# Ask LLM question with OpenAI-only fallback chain (budget-aware)
 
 # This workflow demonstrates:
 # - Multi-model fallback using ONLY OpenAI models

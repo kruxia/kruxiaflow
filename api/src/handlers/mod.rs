@@ -20,7 +20,8 @@ pub use health::{liveness_handler, pool_metrics_handler, readiness_handler, serv
 pub use llm_catalog::{list_providers, search_models};
 pub use oauth::token_handler;
 pub use outputs::{
-    download_activity_file, get_activity_output, get_workflow_output, upload_activity_file,
+    delete_activity_file, delete_workflow_files, download_activity_file, get_activity_output,
+    get_workflow_output, upload_activity_file,
 };
 pub use schedules::{
     create_schedule, delete_schedule, get_schedule, list_schedules, update_schedule,

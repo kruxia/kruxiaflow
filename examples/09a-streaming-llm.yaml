@@ -1,5 +1,5 @@
 name: streaming_llm_example
-description: LLM prompt with token streaming over WebSocket
+# LLM prompt with token streaming over WebSocket
 
 # This workflow demonstrates:
 # - Token streaming for real-time LLM output

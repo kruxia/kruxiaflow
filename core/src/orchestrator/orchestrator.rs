@@ -1,8 +1,9 @@
 use super::{
     ConsumerPacing, OrchestratorConfig, Result,
     dependency_evaluator::{
-        find_ready_or_unresolvable_activities, find_skipped_or_unresolvable_activities,
-        is_workflow_complete, is_workflow_failed, status_to_string,
+        ACTIVITIES_FAILED, find_ready_or_unresolvable_activities,
+        find_skipped_or_unresolvable_activities, is_success_met, is_workflow_complete,
+        status_to_string, success_out_of_reach,
     },
     window::InFlightWindow,
     workflow_state::{
@@ -1176,8 +1177,9 @@ async fn retry_in_ended_workflow(
 /// 1. Compare cost already recorded with the limits: the workflow's cost with
 ///    the workflow's limit, the activity's own cost with its own limit
 /// 2. If a limit is reached and the action is `abort`:
-///    - Mark activity as Failed with "Budget exceeded before execution"
 ///    - Skip scheduling (don't send to queue); see `budget_refusal`
+///    - Fail the activity with "Budget exceeded before execution" (terminal
+///      `ActivityFailed`, `BUDGET_EXCEEDED`); see `fail_unscheduled_activity`
 ///
 /// #### 9b. Template Resolution
 /// For each ready activity:
@@ -1196,8 +1198,9 @@ async fn retry_in_ended_workflow(
 /// For `llm_prompt` and `embedding` activities:
 /// 1. Check accumulated cost plus an estimate of the call vs budget limit
 /// 2. If budget exceeded:
-///    - Mark activity as Failed with "Budget exceeded" error
 ///    - Skip scheduling (don't send to queue)
+///    - Fail the activity with "Budget exceeded before execution" (terminal
+///      `ActivityFailed`, `BUDGET_EXCEEDED`)
 /// 3. If budget OK:
 ///    - Enrich parameters with budget info
 ///    - Continue scheduling
@@ -1852,15 +1855,21 @@ pub async fn process_workflow_event(
                 }
             };
 
-            // A cancelled workflow shows what became of each activity: one
-            // that had not started (not scheduled, waiting for a signal, or
-            // queued and now withdrawn) is skipped. One a worker is running
-            // stays pending, so that its completion or failure is recorded
-            // when it reports. Only when this event is what cancelled the
-            // workflow, not a request that arrived after it had ended.
-            if event.event_type == WorkflowEventType::WorkflowCancelled
-                && state.status == WorkflowStatus::Cancelled
-            {
+            // A workflow that ended early shows what became of each
+            // activity: one that had not started (not scheduled, waiting for
+            // a signal, or queued and now withdrawn) is skipped. One a worker
+            // is running stays pending, so that its completion or failure is
+            // recorded when it reports. Only when this event is what ended
+            // the workflow, not a request that arrived after it had ended.
+            //
+            // A workflow fails early when its success goes out of reach (#83)
+            // and when it passes its timeout; one that failed with every
+            // activity ended has nothing left to mark.
+            let ended_by_this_event = match event.event_type {
+                WorkflowEventType::WorkflowCancelled => state.status == WorkflowStatus::Cancelled,
+                _ => state.status == WorkflowStatus::Failed,
+            };
+            if ended_by_this_event {
                 let running: std::collections::HashSet<String> = sqlx::query_scalar!(
                     r#"
                     SELECT activity_key
@@ -1936,6 +1945,36 @@ pub async fn process_workflow_event(
     // activity (#25). Each extra pass follows at least one new skip, so the
     // loop ends.
     loop {
+        // 3.9. A workflow fails at the moment its success can no longer be
+        // reached, and nothing more is scheduled (#83): without
+        // `settings.success` when an activity has failed, with it when an
+        // activity it needs has failed or been skipped. Checked before each
+        // scheduling pass, so nothing is scheduled in the pass that finds it.
+        //
+        // The pass that processes the `WorkflowFailed` published here
+        // withdraws the queue rows no worker has claimed, closes signal waits
+        // and marks what had not started as skipped. An activity a worker is
+        // running is left to finish, and what it reports is recorded.
+        if let Some(reason) = success_out_of_reach(&definition, &state)? {
+            event_source
+                .publish(NewWorkflowEvent {
+                    workflow_id: event.workflow_id,
+                    event_type: WorkflowEventType::WorkflowFailed,
+                    activity_key: None,
+                    payload: json!({ "reason": reason }),
+                    iteration: None,
+                })
+                .await?;
+            state.status = WorkflowStatus::Failed;
+            tracing::info!(
+                workflow_id = %event.workflow_id,
+                workflow_name = %state.definition_name,
+                reason = %reason,
+                "Workflow failed: its success can no longer be reached"
+            );
+            break;
+        }
+
         // 4. Find ready activities (using updated state)
         let eval_start = std::time::Instant::now();
         let eval_span = profile_span!(
@@ -1990,9 +2029,11 @@ pub async fn process_workflow_event(
         };
         let (ready_activities, unresolvable_activities) = ready_activities;
 
-        // Activities failed for a template error in this pass (#19): not
-        // scheduled, and no ActivityScheduled is published for them
-        let mut template_failed: std::collections::HashSet<String> =
+        // Activities failed in this pass without being scheduled: for a
+        // template error (#19), a budget, or a signal wait that could not be
+        // opened (#79). Their `ActivityFailed` is in flight; they are not
+        // queued, and no ActivityScheduled is published for them
+        let mut failed_unscheduled: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
         // Dependency conditions that cannot be evaluated fail their activity, not
@@ -2059,9 +2100,11 @@ pub async fn process_workflow_event(
                     // budget; #62): it is not scheduled once the cost recorded so
                     // far has reached a budget whose action is `abort`. It
                     // fails without running, as an LLM activity refused on its
-                    // estimate does below, and its dependents are skipped the
-                    // usual way; activities that do not depend on it, and
-                    // activities that are not budgeted, are not affected.
+                    // estimate does below, through a terminal `ActivityFailed`
+                    // (#79): its dependents are then evaluated the usual way (a
+                    // `status == 'failed'` branch runs, others are skipped);
+                    // activities that do not depend on it, and activities that
+                    // are not budgeted, are not affected.
                     // Before anything else: a refused activity takes no held
                     // signal and opens no wait, and one whose wait has just
                     // ended is checked here as it runs.
@@ -2089,13 +2132,15 @@ pub async fn process_workflow_event(
                             &refusal,
                         )
                         .await;
-                        if let Some(activity_state) = state.activities.get_mut(&a.key) {
-                            activity_state.status = WorkflowActivityStatus::Failed;
-                            activity_state.set_error(format!(
-                                "Budget exceeded before execution: {}",
-                                refusal.reason
-                            ));
-                        }
+                        fail_unscheduled_activity(
+                            &mut state,
+                            a,
+                            BUDGET_EXCEEDED,
+                            &format!("Budget exceeded before execution: {}", refusal.reason),
+                            event_source,
+                        )
+                        .await?;
+                        failed_unscheduled.insert(a.key.clone());
                         continue;
                     }
 
@@ -2221,14 +2266,17 @@ pub async fn process_workflow_event(
                                     "Failed to create subscription: {}",
                                     e
                                 );
-                                // Mark activity as failed
-                                if let Some(activity_state) = state.activities.get_mut(&a.key) {
-                                    activity_state.status = WorkflowActivityStatus::Failed;
-                                    activity_state.set_error(format!(
-                                        "Failed to create signal subscription: {}",
-                                        e
-                                    ));
-                                }
+                                // The activity fails, through a terminal
+                                // `ActivityFailed` (#79)
+                                fail_unscheduled_activity(
+                                    &mut state,
+                                    a,
+                                    "SIGNAL_SUBSCRIPTION_FAILED",
+                                    &format!("Failed to create signal subscription: {}", e),
+                                    event_source,
+                                )
+                                .await?;
+                                failed_unscheduled.insert(a.key.clone());
                             }
                         }
                         continue;
@@ -2318,7 +2366,7 @@ pub async fn process_workflow_event(
                                     event_source,
                                 )
                                 .await?;
-                                template_failed.insert(a.key.clone());
+                                failed_unscheduled.insert(a.key.clone());
                                 continue;
                             }
                         };
@@ -2340,12 +2388,17 @@ pub async fn process_workflow_event(
                     // Only schedule if budget check passed
                     if !should_schedule {
                         tracing::warn!("Skipping LLM activity {} due to budget constraint", a.key);
-                        // Mark activity as failed due to budget
-                        if let Some(activity_state) = state.activities.get_mut(&a.key) {
-                            activity_state.status = WorkflowActivityStatus::Failed;
-                            activity_state
-                                .set_error("Budget exceeded before execution".to_string());
-                        }
+                        // The activity fails for the budget, through a terminal
+                        // `ActivityFailed` (#79)
+                        fail_unscheduled_activity(
+                            &mut state,
+                            a,
+                            BUDGET_EXCEEDED,
+                            "Budget exceeded before execution",
+                            event_source,
+                        )
+                        .await?;
+                        failed_unscheduled.insert(a.key.clone());
                         continue;
                     }
 
@@ -2355,7 +2408,7 @@ pub async fn process_workflow_event(
                         Ok(scheduled_for) => scheduled_for,
                         Err(super::OrchestratorError::TemplateFailed(error)) => {
                             fail_unresolvable_activity(&mut state, a, &error, event_source).await?;
-                            template_failed.insert(a.key.clone());
+                            failed_unscheduled.insert(a.key.clone());
                             continue;
                         }
                         Err(other) => return Err(other),
@@ -2367,10 +2420,14 @@ pub async fn process_workflow_event(
                         .get(&a.key)
                         .and_then(|s| s.signal_data.clone());
 
-                    // Copy streaming config from activity definition into settings
+                    // Copy streaming config from activity definition into
+                    // settings, and give an activity without a retry policy
+                    // of its own the workflow's `max_retries` (#87): the
+                    // queue takes the number of tries from `settings.retry`
                     let settings = {
                         let mut s = a.settings.clone().unwrap_or_default();
                         s.streaming = a.streaming.clone();
+                        s.retry = definition.retry_policy_for(a);
                         Some(s)
                     };
 
@@ -2407,8 +2464,8 @@ pub async fn process_workflow_event(
                 // This prevents race condition where activity completes before ActivityScheduled event is processed
                 // (Only for activities that were actually scheduled, not those entering Waiting state)
                 for activity in &ready_activities {
-                    // Failed for a template error: its failure is already in flight
-                    if template_failed.contains(&activity.key) {
+                    // Failed without being scheduled: its failure is already in flight
+                    if failed_unscheduled.contains(&activity.key) {
                         continue;
                     }
                     if let Some(activity_state) = state.activities.get_mut(&activity.key) {
@@ -2416,11 +2473,6 @@ pub async fn process_workflow_event(
                         if activity_state.status == WorkflowActivityStatus::Waiting {
                             continue;
                         }
-                        // Skip activities that failed (e.g., budget or subscription error)
-                        if activity_state.status == WorkflowActivityStatus::Failed {
-                            continue;
-                        }
-
                         // Check if this is a loop-back (re-execution)
                         let is_loop_back =
                             activity_state.status == WorkflowActivityStatus::Completed;
@@ -2462,18 +2514,17 @@ pub async fn process_workflow_event(
                 // Publish ActivityScheduled events (for external observers)
                 // Note: Orchestrator skips these events to avoid duplicate processing
                 for activity in &ready_activities {
-                    // Never queued: failed for a template error (#19)
-                    if template_failed.contains(&activity.key) {
+                    // Never queued: failed without being scheduled (#19, #79)
+                    if failed_unscheduled.contains(&activity.key) {
                         continue;
                     }
                     // Skip activities that entered Waiting state (they got ActivityWaiting events instead)
-                    if let Some(activity_state) = state.activities.get(&activity.key) {
-                        if activity_state.status == WorkflowActivityStatus::Waiting {
-                            continue;
-                        }
-                        if activity_state.status == WorkflowActivityStatus::Failed {
-                            continue;
-                        }
+                    if state
+                        .activities
+                        .get(&activity.key)
+                        .is_some_and(|s| s.status == WorkflowActivityStatus::Waiting)
+                    {
+                        continue;
                     }
 
                     tracing::debug!(
@@ -2567,14 +2618,17 @@ pub async fn process_workflow_event(
             event.workflow_id
         );
 
-        let completion_event = if is_workflow_failed(&state) {
+        // Every activity has ended. Success was still in reach in the last
+        // pass (3.9), so it holds unless that pass's own skips lost it
+        let succeeded = is_success_met(&definition, &state);
+        let completion_event = if !succeeded {
+            let reason = success_out_of_reach(&definition, &state)?
+                .unwrap_or_else(|| ACTIVITIES_FAILED.to_string());
             NewWorkflowEvent {
                 workflow_id: event.workflow_id,
                 event_type: WorkflowEventType::WorkflowFailed,
                 activity_key: None,
-                payload: json!({
-                    "reason": "One or more activities failed",
-                }),
+                payload: json!({ "reason": reason }),
                 iteration: None,
             }
         } else {
@@ -2590,10 +2644,10 @@ pub async fn process_workflow_event(
         event_source.publish(completion_event).await?;
 
         // Update workflow status in memory (will be persisted by save_materialized_state)
-        let new_status = if is_workflow_failed(&state) {
-            WorkflowStatus::Failed
-        } else {
+        let new_status = if succeeded {
             WorkflowStatus::Completed
+        } else {
+            WorkflowStatus::Failed
         };
 
         state.status = new_status;
@@ -2646,6 +2700,10 @@ pub async fn process_workflow_event(
 /// The worker that runs the engine's own activities. Apart from the LLM
 /// activities, nothing it runs costs anything.
 const STD_WORKER: &str = "std";
+
+/// The `error_code` of the `ActivityFailed` event for an activity a budget
+/// refused before it was scheduled.
+const BUDGET_EXCEEDED: &str = "BUDGET_EXCEEDED";
 
 /// Whether a budget can stop an activity from running. An activity is
 /// *budgeted* when it may spend:
@@ -3520,17 +3578,54 @@ async fn record_reported_activity_cost(
 /// the event being processed (usually an upstream activity's completion) did
 /// succeed.
 ///
-/// Instead the failure goes the way a worker's failure does: the activity is
-/// marked `Pending` (a failure is in flight, so nothing schedules it again or
-/// skips it meanwhile) and a terminal `ActivityFailed` is published. When
-/// that event is processed the activity becomes `Failed` with the template
-/// error as its message, and the normal failure handling applies: dependents
-/// are evaluated (a `status == 'failed'` branch runs, others are skipped) and
-/// the workflow fails if nothing else is left to run.
+/// Instead the activity fails with `TEMPLATE_ERROR` and the template error as
+/// its message, through a terminal `ActivityFailed`: see
+/// [`fail_unscheduled_activity`].
 async fn fail_unresolvable_activity(
     state: &mut super::workflow_state::WorkflowState,
     activity_def: &crate::workflow::ActivityDefinition,
     error: &str,
+    event_source: &Arc<dyn EventSource>,
+) -> Result<()> {
+    tracing::error!(
+        workflow_id = %state.workflow_id,
+        activity_key = %activity_def.key,
+        error = %error,
+        "Template resolution failed; failing the activity"
+    );
+    fail_unscheduled_activity(
+        state,
+        activity_def,
+        "TEMPLATE_ERROR",
+        &format!("TEMPLATE_ERROR: {error}"),
+        event_source,
+    )
+    .await
+}
+
+/// Fail an activity the orchestrator will not schedule: its templates do not
+/// resolve, a budget refuses it, or its signal wait cannot be opened.
+///
+/// The failure goes the way a worker's failure does, so that everything that
+/// follows a failure follows this one (#79): the activity is marked `Pending`
+/// (a failure is in flight, so nothing schedules it again or skips it
+/// meanwhile) and a terminal `ActivityFailed` is published. When that event is
+/// processed the activity becomes `Failed` with `message` as its error, its
+/// dependents are evaluated (a `status == 'failed'` branch runs, others are
+/// skipped) and the workflow fails if nothing else is left to run.
+///
+/// Setting the activity `Failed` in place instead does none of that: the pass
+/// that refuses it has already chosen what to schedule, and no event follows
+/// to start another, so a dependent that picks the failure is never scheduled
+/// and the workflow never ends.
+///
+/// The caller keeps the activity out of this pass's scheduling bookkeeping
+/// (`failed_unscheduled` in `process_workflow_event`).
+async fn fail_unscheduled_activity(
+    state: &mut super::workflow_state::WorkflowState,
+    activity_def: &crate::workflow::ActivityDefinition,
+    error_code: &str,
+    message: &str,
     event_source: &Arc<dyn EventSource>,
 ) -> Result<()> {
     let activity_key = &activity_def.key;
@@ -3541,13 +3636,6 @@ async fn fail_unresolvable_activity(
             activity_key
         ))
     })?;
-    let message = format!("TEMPLATE_ERROR: {error}");
-    tracing::error!(
-        workflow_id = %workflow_id,
-        activity_key = %activity_key,
-        error = %error,
-        "Template resolution failed; failing the activity"
-    );
     activity_state.status = WorkflowActivityStatus::Pending;
 
     // For looping activities, include iteration to avoid unique constraint violation
@@ -3563,7 +3651,7 @@ async fn fail_unresolvable_activity(
             activity_key: Some(activity_key.clone()),
             payload: json!({
                 "error": message,
-                "error_code": "TEMPLATE_ERROR",
+                "error_code": error_code,
                 "will_retry": false,
             }),
             iteration,
@@ -3672,7 +3760,7 @@ async fn timeout_checker_task(
         }
 
         // Check for stale activities (activity-level timeout)
-        if let Err(e) = check_and_reclaim_stale_activities(&activity_queue, &event_source).await {
+        if let Err(e) = check_and_reclaim_stale_activities(&activity_queue).await {
             tracing::error!("Failed to check for stale activities: {}", e);
         }
 
@@ -3786,11 +3874,11 @@ pub async fn check_and_timeout_stuck_workflows(
 ///
 /// Activities that have been running longer than their timeout are either:
 /// - Reset to pending (if retries remain) - workers will pick them up again
-/// - Marked as failed (if retries exhausted) - we emit ActivityFailed event
-async fn check_and_reclaim_stale_activities(
-    activity_queue: &Arc<dyn ActivityQueue>,
-    event_source: &Arc<dyn EventSource>,
-) -> Result<()> {
+/// - Marked as failed (if retries exhausted, or the workflow has ended). The
+///   queue writes the `ActivityFailed` event in the transaction that marks
+///   the row (#85), so there is nothing to publish here: a failure and its
+///   event are both recorded, or the activity is reclaimed again next time.
+async fn check_and_reclaim_stale_activities(activity_queue: &Arc<dyn ActivityQueue>) -> Result<()> {
     // Reclaim up to 100 stale activities per check
     let reclaimed = activity_queue.reclaim_stale_activities(100).await?;
 
@@ -3800,8 +3888,6 @@ async fn check_and_reclaim_stale_activities(
 
     tracing::info!("Reclaimed {} stale activities", reclaimed.len());
 
-    // For activities that were marked as failed, emit ActivityFailed events
-    // so the orchestrator can update workflow state
     for activity in reclaimed {
         match activity.action {
             StaleActivityAction::ResetToPending => {
@@ -3815,40 +3901,13 @@ async fn check_and_reclaim_stale_activities(
                 );
             }
             StaleActivityAction::MarkedFailed => {
-                // Emit ActivityFailed event so orchestrator updates workflow state
-                let failed_event = NewWorkflowEvent {
-                    workflow_id: activity.workflow_id,
-                    event_type: WorkflowEventType::ActivityFailed,
-                    activity_key: Some(activity.activity_key.clone()),
-                    payload: json!({
-                        "error": format!(
-                            "Activity timed out after {} retries (max_retries={})",
-                            activity.retry_count,
-                            activity.max_retries
-                        ),
-                        "error_code": "ACTIVITY_TIMEOUT",
-                        "retry_count": activity.retry_count,
-                        "max_retries": activity.max_retries,
-                        "will_retry": false,
-                        "attempt": activity.retry_count + 1,
-                    }),
-                    iteration: activity.iteration,
-                };
-
-                if let Err(e) = event_source.publish(failed_event).await {
-                    tracing::error!(
-                        workflow_id = %activity.workflow_id,
-                        activity_key = %activity.activity_key,
-                        error = %e,
-                        "Failed to publish ActivityFailed event for timed out activity"
-                    );
-                } else {
-                    tracing::warn!(
-                        workflow_id = %activity.workflow_id,
-                        activity_key = %activity.activity_key,
-                        "Published ActivityFailed event for timed out activity"
-                    );
-                }
+                tracing::warn!(
+                    workflow_id = %activity.workflow_id,
+                    activity_key = %activity.activity_key,
+                    retry_count = activity.retry_count,
+                    max_retries = activity.max_retries,
+                    "Timed out activity failed, with its ActivityFailed event"
+                );
             }
         }
     }
@@ -4473,6 +4532,8 @@ mod tests {
             async fn get_activity_summary(&self, activity_id: Uuid) -> std::result::Result<ActivitySummary, crate::queue::QueueError>;
             async fn complete(&self, activity_id: Uuid, worker_id: &str, result: QueueActivityResult) -> std::result::Result<(), crate::queue::QueueError>;
             async fn fail(&self, activity_id: Uuid, worker_id: &str, retryable: bool, result: QueueActivityResult) -> std::result::Result<bool, crate::queue::QueueError>;
+            async fn complete_with_event(&self, activity_id: Uuid, worker_id: &str, result: QueueActivityResult, event: NewWorkflowEvent) -> std::result::Result<(), crate::queue::QueueError>;
+            async fn fail_with_event(&self, activity_id: Uuid, worker_id: &str, retryable: bool, result: QueueActivityResult, event: crate::queue::FailureEvent) -> std::result::Result<bool, crate::queue::QueueError>;
             async fn heartbeat(&self, activity_id: Uuid, worker_id: &str) -> std::result::Result<(), crate::queue::QueueError>;
             async fn cancel_pending(&self, workflow_id: Uuid, activity_key: &str, iteration: Option<i32>) -> std::result::Result<bool, crate::queue::QueueError>;
             async fn cancel_workflow_pending(&self, workflow_id: Uuid) -> std::result::Result<u64, crate::queue::QueueError>;
@@ -4491,7 +4552,6 @@ mod tests {
             async fn expire_subscriptions(&self, limit: i64) -> std::result::Result<Vec<ExpiredSubscription>, crate::subscription::SubscriptionError>;
             async fn recover_expired(&self, limit: i64) -> std::result::Result<Vec<ExpiredSubscription>, crate::subscription::SubscriptionError>;
             async fn delete_subscription(&self, workflow_id: Uuid, activity_key: &str) -> std::result::Result<(), crate::subscription::SubscriptionError>;
-            async fn release_signal(&self, subscription_id: Uuid) -> std::result::Result<(), crate::subscription::SubscriptionError>;
             async fn delete_subscription_by_id(&self, id: Uuid) -> std::result::Result<(), crate::subscription::SubscriptionError>;
         }
     }
@@ -4572,7 +4632,22 @@ mod tests {
 
     // =========================================================================
     // check_and_reclaim_stale_activities tests
+    //
+    // The sweep publishes nothing: the queue writes a timed-out activity's
+    // ActivityFailed event in the transaction that marks its row failed
+    // (core/tests/stale_failure_stop_tests.rs).
     // =========================================================================
+
+    fn stale(action: StaleActivityAction, retry_count: i32, max_retries: i32) -> StaleActivityInfo {
+        StaleActivityInfo {
+            workflow_id: Uuid::now_v7(),
+            activity_key: "step_a".to_string(),
+            iteration: None,
+            action,
+            retry_count,
+            max_retries,
+        }
+    }
 
     #[tokio::test]
     async fn test_reclaim_stale_empty() {
@@ -4582,77 +4657,9 @@ mod tests {
             .times(1)
             .returning(|_| Ok(vec![]));
 
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(0);
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_reclaim_stale_reset_to_pending() {
-        let mut mock_q = MockActivityQ::new();
-        mock_q
-            .expect_reclaim_stale_activities()
-            .times(1)
-            .returning(|_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id: Uuid::now_v7(),
-                    activity_key: "step_a".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::ResetToPending,
-                    retry_count: 1,
-                    max_retries: 3,
-                }])
-            });
-
-        let mut mock_es = MockEventSrc::new();
-        // ResetToPending does NOT publish events
-        mock_es.expect_publish().times(0);
-
-        let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
-
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_reclaim_stale_marked_failed() {
-        let workflow_id = Uuid::now_v7();
-        let mut mock_q = MockActivityQ::new();
-        mock_q
-            .expect_reclaim_stale_activities()
-            .times(1)
-            .returning(move |_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id,
-                    activity_key: "step_b".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::MarkedFailed,
-                    retry_count: 3,
-                    max_retries: 3,
-                }])
-            });
-
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(1).returning(|event| {
-            assert_eq!(event.event_type, WorkflowEventType::ActivityFailed);
-            assert_eq!(event.activity_key, Some("step_b".to_string()));
-            assert_eq!(
-                event.payload["error_code"].as_str().unwrap(),
-                "ACTIVITY_TIMEOUT"
-            );
-            Ok(())
-        });
-
-        let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
-
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
+        let result = check_and_reclaim_stale_activities(&arc_q).await;
         assert!(result.is_ok());
     }
 
@@ -4664,71 +4671,33 @@ mod tests {
             .times(1)
             .returning(|_| {
                 Ok(vec![
-                    StaleActivityInfo {
-                        workflow_id: Uuid::now_v7(),
-                        activity_key: "reset_me".to_string(),
-                        iteration: None,
-                        action: StaleActivityAction::ResetToPending,
-                        retry_count: 1,
-                        max_retries: 3,
-                    },
-                    StaleActivityInfo {
-                        workflow_id: Uuid::now_v7(),
-                        activity_key: "fail_me".to_string(),
-                        iteration: Some(2),
-                        action: StaleActivityAction::MarkedFailed,
-                        retry_count: 5,
-                        max_retries: 5,
-                    },
+                    stale(StaleActivityAction::ResetToPending, 1, 3),
+                    stale(StaleActivityAction::MarkedFailed, 5, 5),
                 ])
             });
 
-        let mut mock_es = MockEventSrc::new();
-        // Only MarkedFailed publishes an event
-        mock_es.expect_publish().times(1).returning(|event| {
-            assert_eq!(event.activity_key, Some("fail_me".to_string()));
-            assert_eq!(event.iteration, Some(2));
-            Ok(())
-        });
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        check_and_reclaim_stale_activities(&arc_q, &arc_es)
-            .await
-            .unwrap();
+        check_and_reclaim_stale_activities(&arc_q).await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_reclaim_stale_publish_error_is_not_fatal() {
+    async fn test_reclaim_stale_queue_error_is_returned() {
         let mut mock_q = MockActivityQ::new();
         mock_q
             .expect_reclaim_stale_activities()
             .times(1)
             .returning(|_| {
-                Ok(vec![StaleActivityInfo {
-                    workflow_id: Uuid::now_v7(),
-                    activity_key: "step_c".to_string(),
-                    iteration: None,
-                    action: StaleActivityAction::MarkedFailed,
-                    retry_count: 3,
-                    max_retries: 3,
-                }])
+                // As when a failure's event could not be written: the
+                // transaction rolled back, and nothing was reclaimed
+                Err(crate::queue::QueueError::DatabaseError(
+                    sqlx::Error::Protocol("event insert failed".to_string()),
+                ))
             });
 
-        let mut mock_es = MockEventSrc::new();
-        mock_es.expect_publish().times(1).returning(|_| {
-            Err(crate::events::EventError::Database(sqlx::Error::Protocol(
-                "publish failed".to_string(),
-            )))
-        });
-
         let arc_q: Arc<dyn ActivityQueue> = Arc::new(mock_q);
-        let arc_es: Arc<dyn EventSource> = Arc::new(mock_es);
 
-        // Should not propagate publish error (it's logged but ignored)
-        let result = check_and_reclaim_stale_activities(&arc_q, &arc_es).await;
-        assert!(result.is_ok());
+        assert!(check_and_reclaim_stale_activities(&arc_q).await.is_err());
     }
 
     // =========================================================================

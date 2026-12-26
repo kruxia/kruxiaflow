@@ -6,7 +6,8 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum_test::TestServer;
 use bcrypt::hash;
 use kruxiaflow_api::dto::{
-    GetActivityOutputResponse, GetWorkflowOutputResponse, UploadActivityFileResponse,
+    DeleteWorkflowFilesResponse, GetActivityOutputResponse, GetWorkflowOutputResponse,
+    UploadActivityFileResponse,
 };
 use kruxiaflow_api::handlers::workflows::SubmitWorkflowResponse;
 use kruxiaflow_api::{AppState, AppStateBuild, app_router};
@@ -117,13 +118,13 @@ async fn deploy_test_workflow(server: &TestServer, token: &str, name: &str) -> S
                 {
                     "key": "step1",
                     "worker": "test",
-                    "name": "echo",
+                    "activity_name": "echo",
                     "parameters": {}
                 },
                 {
                     "key": "step2",
                     "worker": "test",
-                    "name": "echo",
+                    "activity_name": "echo",
                     "parameters": {},
                     "depends_on": ["step1"]
                 }
@@ -874,4 +875,225 @@ async fn test_upload_file_overwrite_existing(pool: PgPool) {
 
     assert_eq!(download_response.status_code(), StatusCode::OK);
     assert_eq!(download_response.as_bytes().as_ref(), new_content);
+}
+
+// ============================================================================
+// File Delete Tests (#64)
+// ============================================================================
+
+fn file_path(workflow_id: Uuid, activity_key: &str, filename: &str) -> String {
+    format!("/api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}")
+}
+
+fn bearer(token: &str) -> (HeaderName, HeaderValue) {
+    (
+        HeaderName::from_static("authorization"),
+        HeaderValue::from_str(&format!("Bearer {}", token)).unwrap(),
+    )
+}
+
+async fn upload_file(server: &TestServer, token: &str, path: &str) {
+    let (name, value) = bearer(token);
+    let response = server
+        .post(path)
+        .add_header(name, value)
+        .bytes(b"content".to_vec().into())
+        .await;
+    assert_eq!(response.status_code(), StatusCode::CREATED);
+}
+
+async fn download_status(server: &TestServer, token: &str, path: &str) -> StatusCode {
+    let (name, value) = bearer(token);
+    server.get(path).add_header(name, value).await.status_code()
+}
+
+async fn large_object_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_largeobject_metadata")
+        .fetch_one(pool)
+        .await
+        .expect("Failed to count large objects")
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_file_removes_it_and_its_content(pool: PgPool) {
+    let server = setup_test_server(pool.clone()).await;
+    let token = get_test_token(&server).await;
+    let workflow_id = Uuid::now_v7();
+    let one = file_path(workflow_id, "step1", "one.txt");
+    let two = file_path(workflow_id, "step1", "two.txt");
+    upload_file(&server, &token, &one).await;
+    upload_file(&server, &token, &two).await;
+    assert_eq!(large_object_count(&pool).await, 2);
+
+    let (name, value) = bearer(&token);
+    let response = server.delete(&one).add_header(name, value).await;
+
+    assert_eq!(response.status_code(), StatusCode::NO_CONTENT);
+    assert!(response.as_bytes().is_empty());
+    assert_eq!(
+        download_status(&server, &token, &one).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(large_object_count(&pool).await, 1);
+    // The other file of the activity is untouched
+    assert_eq!(download_status(&server, &token, &two).await, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_file_that_is_not_there(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_test_token(&server).await;
+    let workflow_id = Uuid::now_v7();
+    let path = file_path(workflow_id, "step1", "one.txt");
+
+    // A file that never was
+    let (name, value) = bearer(&token);
+    let response = server.delete(&path).add_header(name, value).await;
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = response.json();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'one.txt' not found")
+    );
+
+    // A delete that succeeded, sent again
+    upload_file(&server, &token, &path).await;
+    let (name, value) = bearer(&token);
+    let response = server.delete(&path).add_header(name, value).await;
+    assert_eq!(response.status_code(), StatusCode::NO_CONTENT);
+    let (name, value) = bearer(&token);
+    let response = server.delete(&path).add_header(name, value).await;
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_file_requires_authentication(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_test_token(&server).await;
+    let path = file_path(Uuid::now_v7(), "step1", "one.txt");
+    upload_file(&server, &token, &path).await;
+
+    let response = server.delete(&path).await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        download_status(&server, &token, &path).await,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_workflow_files_removes_them_all_and_says_how_many(pool: PgPool) {
+    let server = setup_test_server(pool.clone()).await;
+    let token = get_test_token(&server).await;
+    let workflow_id = Uuid::now_v7();
+    let other_workflow = Uuid::now_v7();
+    let files = [
+        file_path(workflow_id, "step1", "one.txt"),
+        file_path(workflow_id, "step1", "two.txt"),
+        file_path(workflow_id, "step2", "three.txt"),
+    ];
+    for path in &files {
+        upload_file(&server, &token, path).await;
+    }
+    let kept = file_path(other_workflow, "step1", "keep.txt");
+    upload_file(&server, &token, &kept).await;
+
+    let (name, value) = bearer(&token);
+    let response = server
+        .delete(&format!("/api/v1/workflows/{workflow_id}/files"))
+        .add_header(name, value)
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+    let body: DeleteWorkflowFilesResponse = response.json();
+    assert_eq!(body.workflow_id, workflow_id);
+    assert_eq!(body.deleted, 3);
+    for path in &files {
+        assert_eq!(
+            download_status(&server, &token, path).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // Another workflow's file is untouched, and it is the only content left
+    assert_eq!(
+        download_status(&server, &token, &kept).await,
+        StatusCode::OK
+    );
+    assert_eq!(large_object_count(&pool).await, 1);
+
+    // Sent again, and for an id no workflow has: nothing to delete
+    for id in [workflow_id, Uuid::now_v7()] {
+        let (name, value) = bearer(&token);
+        let response = server
+            .delete(&format!("/api/v1/workflows/{id}/files"))
+            .add_header(name, value)
+            .await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: DeleteWorkflowFilesResponse = response.json();
+        assert_eq!(body.deleted, 0);
+    }
+}
+
+/// Only the files go: the workflow and what its activities put out are kept.
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_workflow_files_keeps_the_workflow(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_test_token(&server).await;
+    let def_name = "test_delete_files_keeps_workflow";
+    deploy_test_workflow(&server, &token, def_name).await;
+    let workflow_id = submit_workflow(&server, &token, def_name).await;
+    upload_file(&server, &token, &file_path(workflow_id, "step1", "one.txt")).await;
+
+    let (name, value) = bearer(&token);
+    let response = server
+        .delete(&format!("/api/v1/workflows/{workflow_id}/files"))
+        .add_header(name, value)
+        .await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let (name, value) = bearer(&token);
+    let response = server
+        .get(&format!("/api/v1/workflows/{workflow_id}"))
+        .add_header(name, value)
+        .await;
+    assert_eq!(response.status_code(), StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_workflow_files_requires_authentication(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let token = get_test_token(&server).await;
+    let workflow_id = Uuid::now_v7();
+    let path = file_path(workflow_id, "step1", "one.txt");
+    upload_file(&server, &token, &path).await;
+
+    let response = server
+        .delete(&format!("/api/v1/workflows/{workflow_id}/files"))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        download_status(&server, &token, &path).await,
+        StatusCode::OK
+    );
+}
+
+/// The routes are in the API description clients are generated from.
+#[sqlx::test(migrations = "../migrations")]
+async fn test_delete_routes_are_in_the_openapi_description(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+
+    let spec: serde_json::Value = server.get("/api/v1/openapi.json").await.json();
+
+    let paths = &spec["paths"];
+    assert!(
+        paths["/api/v1/workflows/{workflow_id}/activities/{activity_key}/files/{filename}"]
+            ["delete"]
+            .is_object()
+    );
+    assert!(paths["/api/v1/workflows/{workflow_id}/files"]["delete"].is_object());
+    assert!(spec["components"]["schemas"]["DeleteWorkflowFilesResponse"].is_object());
 }

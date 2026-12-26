@@ -1,5 +1,5 @@
 name: research_assistant
-description: Ask LLM question with automatic model fallback and budget-aware provider selection
+# Ask LLM question with automatic model fallback and budget-aware provider selection
 
 # This workflow demonstrates:
 # - Multi-model LLM fallback chains for high availability

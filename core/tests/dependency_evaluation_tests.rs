@@ -877,8 +877,11 @@ fn test_failed_activity_with_explicit_condition_allows_following() {
                 settings: None,
                 depends_on: Some(vec![ActivityRelationship {
                     activity_key: "process".to_string(),
-                    // Explicit condition checking for failure
-                    conditions: Some(vec!["{{process.error != null}}".to_string()]),
+                    // Explicit condition checking for failure: it reads
+                    // process.status, so it is evaluated after a failure (#78)
+                    conditions: Some(vec![
+                        "{{process.status == 'failed' and process.error != null}}".to_string(),
+                    ]),
                     is_back_edge: false,
                 }]),
                 dependency_of: None,
