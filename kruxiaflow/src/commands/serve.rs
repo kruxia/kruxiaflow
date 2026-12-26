@@ -118,7 +118,7 @@ Example: --max-activities 32"
     #[arg(
         long,
         env = "KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM",
-        help = "RSA public key for JWT validation (optional, derived from private key if not provided)"
+        help = "RSA public key for JWT validation (optional: taken from the private key if not provided; if provided, it must be the private key's)"
     )]
     pub oauth_public_key: Option<String>,
 
@@ -669,6 +669,8 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
         .map_err(|e| anyhow::anyhow!("Failed to connect to database: {}", e))?;
 
     tracing::info!("Database connection successful");
+    crate::db_limits::warn_if_pool_exceeds_server(&pool, cmd.event_wake.connections_outside_pool())
+        .await;
 
     // 2. Create shared services
     tracing::info!("Initializing services...");
@@ -709,7 +711,7 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
 
     // Create subscription service for activities waiting for signals
     let subscription_service: Arc<dyn SubscriptionService> =
-        Arc::new(PostgresSubscriptionService::new(pool.clone()));
+        Arc::new(PostgresSubscriptionService::new(pool.clone()).with_announcer(announcer.clone()));
 
     // Create API state with shutdown token
     let state = AppState::new(

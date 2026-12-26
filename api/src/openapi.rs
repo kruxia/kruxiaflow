@@ -1,6 +1,6 @@
 use crate::dto::{
-    ActivityOutputSummary, FileInfo, GetActivityOutputResponse, GetWorkflowOutputResponse,
-    UploadActivityFileResponse,
+    ActivityOutputSummary, DeleteWorkflowFilesResponse, FileInfo, GetActivityOutputResponse,
+    GetWorkflowOutputResponse, UploadActivityFileResponse,
 };
 use crate::error::{ApiError, ApiErrorResponse, ErrorCode};
 use crate::handlers::cache::{InvalidatePatternRequest, InvalidateResponse};
@@ -87,6 +87,8 @@ use utoipa::OpenApi;
         crate::handlers::outputs::get_workflow_output,
         crate::handlers::outputs::download_activity_file,
         crate::handlers::outputs::upload_activity_file,
+        crate::handlers::outputs::delete_activity_file,
+        crate::handlers::outputs::delete_workflow_files,
 
         // Worker Activity APIs
         crate::handlers::workers::poll_activities,
@@ -161,6 +163,7 @@ use utoipa::OpenApi;
             ActivityOutputSummary,
             FileInfo,
             UploadActivityFileResponse,
+            DeleteWorkflowFilesResponse,
 
             // Worker Activity schemas
             PollActivitiesRequest,

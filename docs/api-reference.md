@@ -206,16 +206,38 @@ Content-Type: application/json
         "url": "https://api.payment.com/authorize",
         "method": "POST"
       },
-      "depends_on": [
-        {"key": "validate_card"}
-      ],
-      "outputs": [
-        {"name": "auth_id", "type": "string"}
-      ]
+      "depends_on": ["validate_card"],
+      "outputs": ["auth_id"]
     }
   ]
 }
 ```
+
+A key that a definition does not have is refused with `422`, wherever it is
+written outside an activity's `parameters`: nothing in a definition is
+ignored. The error names the key and the keys that exist, under the place it
+was found:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Validation failed",
+    "details": {
+      "field_errors": {
+        "activity.authorize_payment.settings": [
+          "Unknown key 'timeout' in an activity's settings. The keys it can have are: timeout_seconds, retry, budget, cache, cache_ttl, iteration_limit, delay, scheduled_for, wait_for_signal"
+        ]
+      }
+    }
+  }
+}
+```
+
+A definition has no `description` (make it a comment), `streaming` is set on
+the activity and not under its `settings`, and `version` and `created_at`
+are the server's: leave them out of a definition taken from
+`GET /api/v1/workflow_definitions/:name`.
 
 **Response** (201 Created):
 ```json
@@ -273,6 +295,12 @@ Authorization: Bearer <token>
 {
   "name": "payment_processing",
   "version": "20251105.143022.123456",
+  "settings": {
+    "timeout": 600,
+    "max_retries": 1,
+    "budget": { "limit": "2.50", "action": "abort" },
+    "success": { "all_of": ["capture_payment"] }
+  },
   "activities": [
     {
       "key": "authorize_payment",
@@ -286,6 +314,11 @@ Authorization: Bearer <token>
   "created_at": "2025-11-05T14:30:22.123456Z"
 }
 ```
+
+`settings` are the definition's own, as they were deployed: only what it
+set is there, and a definition with no settings has no `settings` key.
+Without `version` and `created_at`, which are the server's, the response is
+the definition: deploying it again answers `"unchanged": true`.
 
 ---
 
@@ -515,7 +548,8 @@ Content-Type: application/json
   version, default: latest at fire time)
 - Exactly one of `cron` / `interval_seconds` - Required. `cron` is standard
   5-field crontab (minute granularity) or 6-field with leading seconds;
-  `timezone` (IANA name, default UTC) applies to cron only
+  `timezone` (IANA name, default UTC) applies to cron only. See
+  [Day of the week](#day-of-the-week) for how the last field is numbered
 - `overlap_policy` - `skip` (default: don't submit while the previous run is
   still active) or `allow`
 - `enabled` - Default true
@@ -543,6 +577,28 @@ Content-Type: application/json
 ```
 
 **Errors**: 400 (invalid cadence, unknown definition), 409 (name exists)
+
+#### Day of the week
+
+A 5-field `cron` is read as crontab reads it. A 6-field one (leading
+seconds), or 7-field (a year at the end), is read as the
+[`cron` crate](https://docs.rs/cron) reads it, which numbers the days of the
+week differently. Names (`MON`, `mon-fri`) mean the same in both, so prefer
+them where an expression may be read by either rule.
+
+| Day of the week | 5-field (crontab)       | 6- or 7-field      |
+|-----------------|-------------------------|--------------------|
+| Numbers         | 0-7: 0 and 7 are Sunday | 1-7: 1 is Sunday   |
+| `1`             | Monday                  | Sunday             |
+| `1-5`           | Monday to Friday        | Sunday to Thursday |
+| `0`             | Sunday                  | refused            |
+| `7`             | Sunday                  | Saturday           |
+| `MON-FRI`       | Monday to Friday        | Monday to Friday   |
+
+In a 5-field expression the day may be a single value, a list (`1,3,5`), a
+range (`1-5`; `5-7` is Friday to Sunday) or a range with a step (`1-5/2`).
+A number above 7 is refused. The day of the week is the day in the schedule's
+`timezone`.
 
 ### List Schedules
 
@@ -790,6 +846,45 @@ Upload a file associated with an activity.
 }
 ```
 
+### Delete Activity File
+
+```http
+DELETE /api/v1/workflows/:workflow_id/activities/:activity_key/files/:filename
+Authorization: Bearer <token>
+```
+
+Remove a file and its content from storage. Kruxia Flow never removes a workflow's files itself: they are kept until they are deleted with this request or the next one.
+
+**Response**: `204 No Content`
+
+**Error Responses**:
+- `404 Not Found` - There is no such file (also the answer when a delete that succeeded is sent again)
+- `500 Internal Server Error` - The file could not be deleted. It is still there, and the request can be sent again
+
+An output that names the file still names it; a download of it then answers 404.
+
+### Delete Workflow Files
+
+```http
+DELETE /api/v1/workflows/:workflow_id/files
+Authorization: Bearer <token>
+```
+
+Remove every file the workflow's activities wrote. The workflow, its events and its outputs are kept.
+
+**Response** (200 OK):
+```json
+{
+  "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
+  "deleted": 3
+}
+```
+
+`deleted` is 0 when the workflow has no files, and when no workflow has the id.
+
+**Error Responses**:
+- `500 Internal Server Error` - The files could not be deleted. They are still there, and the request can be sent again
+
 ---
 
 ## Cost Tracking
@@ -983,8 +1078,15 @@ Content-Type: application/json
         "amount": 100.00
       },
       "settings": {
-        "timeout": 300,
-        "max_retries": 3
+        "timeout_seconds": 300,
+        "retry": {
+          "max_attempts": 4,
+          "strategy": "exponential",
+          "base_seconds": 2,
+          "factor": 2.0,
+          "max_seconds": 300
+        },
+        "cache": false
       },
       "timeout_seconds": 300,
       "output_definitions": [
@@ -1538,6 +1640,8 @@ All endpoints return structured error responses:
 | GET    | /api/v1/workflows/:id/activities/:key/output          | Get activity output        |
 | GET    | /api/v1/workflows/:id/activities/:key/files/:filename | Download activity file     |
 | POST   | /api/v1/workflows/:id/activities/:key/files/:filename | Upload activity file       |
+| DELETE | /api/v1/workflows/:id/activities/:key/files/:filename | Delete activity file       |
+| DELETE | /api/v1/workflows/:workflow_id/files                  | Delete workflow files      |
 | GET    | /api/v1/workflows/:workflow_id/cost                   | Get workflow cost          |
 | GET    | /api/v1/workflows/:workflow_id/cost/history           | Get workflow cost history  |
 | GET    | /api/v1/cost/analytics                                | Get cost analytics         |

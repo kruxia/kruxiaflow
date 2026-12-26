@@ -234,13 +234,8 @@ activities:
       prompt: "{{INPUT.question}}"
       max_tokens: 200
     settings:
-      cache:
-        enabled: true
-        ttl_seconds: 3600
-        key:
-          - llm_prompt
-          - "{{parameters.model}}"
-          - "{{parameters.prompt}}"
+      cache: true
+      cache_ttl: 3600   # seconds
 ```
 
 Identical queries hit cache instead of the LLM. (NOTE: Semantic caching is planned.)

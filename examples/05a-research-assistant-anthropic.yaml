@@ -1,5 +1,5 @@
 name: research_assistant_anthropic
-description: Ask LLM question with Anthropic-only fallback chain (budget-aware)
+# Ask LLM question with Anthropic-only fallback chain (budget-aware)
 
 # This workflow demonstrates:
 # - Multi-model fallback using ONLY Anthropic models

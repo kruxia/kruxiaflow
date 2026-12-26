@@ -10,8 +10,13 @@ pub use models::*;
 pub use monitor::QueueMonitor;
 pub use postgres_queue::PostgresQueue;
 
+use crate::events::NewWorkflowEvent;
 use async_trait::async_trait;
 use uuid::Uuid;
+
+/// Builds an activity failure's event from whether the activity will be
+/// retried, which the queue decides inside the transaction
+pub type FailureEvent = Box<dyn FnOnce(bool) -> NewWorkflowEvent + Send>;
 
 /// Activity details for event publishing
 #[derive(Debug, Clone, Default)]
@@ -63,6 +68,30 @@ pub trait ActivityQueue: Send + Sync {
         result: ActivityResult,
     ) -> Result<bool>;
 
+    /// Complete an activity and write its `ActivityCompleted` event in the
+    /// same transaction: both are recorded or neither is. An engine that stops
+    /// partway leaves the activity running under the worker's claim, so the
+    /// claim timeout runs it again and a retried report succeeds.
+    async fn complete_with_event(
+        &self,
+        activity_id: Uuid,
+        worker_id: &str,
+        result: ActivityResult,
+        event: NewWorkflowEvent,
+    ) -> Result<()>;
+
+    /// Fail an activity, as [`ActivityQueue::fail`], and write the event that
+    /// `event` builds from whether it will be retried, in the same
+    /// transaction: both are recorded or neither is.
+    async fn fail_with_event(
+        &self,
+        activity_id: Uuid,
+        worker_id: &str,
+        retryable: bool,
+        result: ActivityResult,
+        event: FailureEvent,
+    ) -> Result<bool>;
+
     /// Send heartbeat for long-running activity (extends timeout deadline)
     async fn heartbeat(&self, activity_id: Uuid, worker_id: &str) -> Result<()>;
 
@@ -96,9 +125,15 @@ pub trait ActivityQueue: Send + Sync {
     /// This is a background maintenance operation that:
     /// - Finds activities where status='running' AND NOW() > claimed_at + timeout_duration
     /// - If retry_count < max_retries: resets to pending for retry
-    /// - If retry_count >= max_retries: marks as failed
+    /// - If retry_count >= max_retries, or its workflow has ended: marks as
+    ///   failed, and writes its terminal `ActivityFailed` event
+    ///   ([`StaleActivityInfo::timed_out_event`]) in the same transaction, so
+    ///   both are recorded or neither is. An engine that stops partway leaves
+    ///   the activity running and past its timeout, and the next call
+    ///   reclaims it again.
     ///
-    /// Returns information about all reclaimed activities for event emission.
+    /// Returns information about all reclaimed activities. The caller
+    /// publishes nothing for them.
     async fn reclaim_stale_activities(&self, limit: i64) -> Result<Vec<StaleActivityInfo>>;
 
     /// Time until the earliest pending activity for `worker` that is

@@ -124,7 +124,7 @@
 # ✅ Template expressions for complex data access (chunk.content, chunk.metadata.source)
 
 name: rag_query
-description: Answer questions using RAG (Retrieval-Augmented Generation) with embeddings and LLM
+# Answer questions using RAG (Retrieval-Augmented Generation) with embeddings and LLM
 
 activities:
   # Step 1: Generate embedding for user question

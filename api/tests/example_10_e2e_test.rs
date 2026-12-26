@@ -374,7 +374,7 @@ async fn test_example_10_order_processing_with_email(pool: PgPool) {
     let workflow_yaml = format!(
         r#"
 name: order_processing_test
-description: Test order processing with database transaction and email confirmation
+# Test order processing with database transaction and email confirmation
 
 activities:
   # Step 1: Mock inventory check (using health endpoint as mock)

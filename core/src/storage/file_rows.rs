@@ -135,6 +135,22 @@ pub(super) async fn delete(
         .transpose()
 }
 
+/// Look up where the content of each of a workflow's files is stored.
+pub(super) async fn workflow_locations<'e>(
+    executor: impl PgExecutor<'e>,
+    workflow_id: Uuid,
+) -> Result<Vec<StoredLocation>> {
+    let rows: Vec<LocationRow> =
+        sqlx::query_as("SELECT oid::int4, storage_key FROM workflow_files WHERE workflow_id = $1")
+            .bind(workflow_id)
+            .fetch_all(executor)
+            .await?;
+
+    rows.into_iter()
+        .map(|(oid, key)| StoredLocation::from_columns(oid, key))
+        .collect()
+}
+
 /// Delete every metadata row of a workflow, returning where their content was stored.
 pub(super) async fn delete_workflow(
     tx: &mut Transaction<'_, Postgres>,

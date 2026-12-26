@@ -1,0 +1,82 @@
+# First built as a trap for #29 and #37, both since fixed. Its trap label is
+# off, so its runs are judged like any other run's.
+#
+# What the bug did to this machine, as written before the fix ("main" is the
+# engine of that time): Before #37's fix, vigilance's {{SIGNAL.*}} template
+# is undefined when the step becomes ready, so it never waits. On main that
+# template error lands on depart, which is marked failed although it ran
+# (#19); vigilance is skipped, nothing is signaled or times out, brakes and
+# next_station stay not_scheduled, and the workflow stays running. Before
+# #29's fix, a pressed pedal fails vigilance as soon as it's signaled.
+name: Dead man's switch
+kind: compound
+picture: >
+  A train departs, and the driver has a few seconds to press the vigilance
+  pedal. Pressed, the train runs on to the next station. If the driver
+  doesn't press it in time, the switch trips and the brakes go on: the
+  train is stopped, which is what the switch is for, so the run still ends
+  well, with the missed press on record. A press that comes after the
+  switch has tripped is too late, and changes nothing.
+edge: >
+  An operator-presence check on a remote pump: the operator must confirm
+  within seconds, or a safe-stop step runs instead. The run succeeds either
+  way, and a confirmation that comes after the timeout is refused.
+functions:
+  - "settings.success with any_of: the workflow succeeds when one of two steps completes"
+  - "on_timeout: fail, when nobody signals: the step fails, and the workflow carries on because its success is still in reach"
+  - a step that depends on the failed step with no condition is skipped
+  - "a step whose condition picks the failure ({{<step>.status == 'failed'}}) runs, as the other way to succeed"
+  - a workflow that completes with a failed step, which stays failed
+  - a signal that arrives after the wait has timed out is refused
+runs:
+  - name: the driver presses the pedal
+    input: { train: Night mail }
+    timeout_seconds: 10
+    signals:
+      - step: vigilance
+        event: press
+        data: { driver: Agnes }
+    expect:
+      status: completed
+      steps:
+        depart: { status: completed, runs: 1 }
+        vigilance: { status: completed, runs: 1 }
+        next_station: { status: completed, runs: 1 }
+        brakes: { status: skipped, runs: 0 }
+      outputs:
+        - step: next_station
+          output: echo
+          equals: { arrived: Night mail, driver: Agnes }
+  - name: the driver is asleep
+    input: { train: Milk train }
+    timeout_seconds: 10
+    expect:
+      status: completed
+      steps:
+        depart: { status: completed, runs: 1 }
+        vigilance: { status: failed, runs: 0 }
+        next_station: { status: skipped, runs: 0 }
+        brakes: { status: completed, runs: 1 }
+      outputs:
+        - step: brakes
+          output: echo
+          equals: { stopped: Milk train }
+  - name: the driver wakes too late
+    input: { train: Sleeper }
+    timeout_seconds: 10
+    signals:
+      - step: vigilance
+        event: press
+        data: { driver: Agnes }
+        late: true
+    expect:
+      status: completed
+      steps:
+        depart: { status: completed, runs: 1 }
+        vigilance: { status: failed, runs: 0 }
+        next_station: { status: skipped, runs: 0 }
+        brakes: { status: completed, runs: 1 }
+      outputs:
+        - step: brakes
+          output: echo
+          equals: { stopped: Sleeper }

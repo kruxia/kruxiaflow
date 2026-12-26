@@ -416,6 +416,36 @@ async fn test_validate_token_success(pool: PgPool) {
     assert!(claims.exp > now, "Token should not be expired");
 }
 
+/// #63: given only the private key, the service issued tokens and then
+/// refused every one of them
+#[sqlx::test(migrations = "../migrations")]
+async fn test_token_issued_with_only_the_private_key_is_accepted(pool: PgPool) {
+    let service = PostgresAuthService::new(
+        pool.clone(),
+        AuthConfig {
+            rsa_private_key_pem: test_private_key(),
+            rsa_public_key_pem: None,
+            jwt_issuer: "test".to_string(),
+            jwt_audience: "test-api".to_string(),
+            token_ttl: 3600,
+        },
+    )
+    .expect("a private key is enough");
+
+    create_test_client(&pool, "private-key-only", "test-secret").await;
+    let response = service
+        .authenticate_client("private-key-only", "test-secret")
+        .await
+        .unwrap();
+
+    let claims = service
+        .validate_token(&response.access_token)
+        .await
+        .expect("the token the service issued is accepted");
+    assert_eq!(claims.iss, "test");
+    assert_eq!(claims.aud, "test-api");
+}
+
 #[sqlx::test(migrations = "../migrations")]
 async fn test_validate_token_malformed(pool: PgPool) {
     let service = setup_auth_service(pool).await;
