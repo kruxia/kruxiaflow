@@ -10,7 +10,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod api_keys;
 mod postgres;
+pub use api_keys::{
+    API_KEY_NAME_MAX_LEN, API_KEY_PREFIX, ApiKey, ApiKeyStatus, authenticate_api_key,
+    create_api_key, hash_api_key, is_api_key, list_api_keys, revoke_api_key, validate_api_key_name,
+};
 pub use postgres::{PostgresAuthService, hash_refresh_token};
 
 /// Authentication service error
@@ -27,6 +32,12 @@ pub enum AuthError {
 
     #[error("Revoked token")]
     RevokedToken,
+
+    #[error("An API key named '{0}' is in use; revoke it first, or choose another name")]
+    ApiKeyNameInUse(String),
+
+    #[error("Invalid API key name: {0}")]
+    InvalidApiKeyName(String),
 
     #[error("Database error: {0}")]
     DatabaseError(#[from] sqlx::Error),
@@ -130,9 +141,11 @@ pub trait AuthenticationService: Send + Sync {
     /// OAuth 2.0 refresh_token flow.
     async fn refresh_token(&self, refresh_token: &str) -> AuthResult<AuthResponse>;
 
-    /// Validate access token and return claims
+    /// Validate a Bearer value and return its claims
     ///
-    /// Used by API middleware to validate Bearer tokens.
+    /// The value is an access token or an API key (see `is_api_key`). Every
+    /// surface that authenticates a request calls this: the API middleware,
+    /// the WebSocket handlers and the MCP server.
     async fn validate_token(&self, token: &str) -> AuthResult<Claims>;
 
     /// Whether a token subject (`Claims::sub`) is an active OAuth client

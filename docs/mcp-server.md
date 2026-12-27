@@ -64,18 +64,22 @@ Or check a `.mcp.json` into your project (this repository ships one):
 }
 ```
 
-With authentication enabled (any non-dev deployment), pass the same Bearer
-token the REST API uses:
+With authentication enabled (any non-dev deployment), give the client an
+[API key](api-reference.md#api-keys). An MCP client sends the one header it is
+configured with and cannot renew an access token, which lasts 24 hours; a key
+works until it is revoked:
 
 ```bash
-TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/oauth/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "grant_type=client_credentials&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET" \
-  | jq -r .access_token)
+KEY=$(kruxiaflow api-key create --name claude-code)
+# With Docker Compose:
+# KEY=$(docker compose exec -T kruxiaflow /kruxiaflow api-key create --name claude-code)
 
 claude mcp add --transport http kruxiaflow http://localhost:8081/mcp \
-  --header "Authorization: Bearer $TOKEN"
+  --header "Authorization: Bearer $KEY"
 ```
+
+Give each client its own key, named for the client, so that one can be revoked
+without the others: `kruxiaflow api-key revoke --name claude-code`.
 
 ### Cursor
 
@@ -86,7 +90,7 @@ claude mcp add --transport http kruxiaflow http://localhost:8081/mcp \
   "mcpServers": {
     "kruxiaflow": {
       "url": "http://localhost:8081/mcp",
-      "headers": { "Authorization": "Bearer <token>" }
+      "headers": { "Authorization": "Bearer <API key>" }
     }
   }
 }
@@ -97,13 +101,15 @@ Omit `headers` in dev mode.
 ### Any MCP client
 
 Point any Streamable-HTTP-capable MCP client at `http://localhost:8081/mcp`
-with an `Authorization: Bearer <token>` header (not needed in dev mode).
+with an `Authorization: Bearer <API key>` header (not needed in dev mode).
 
 ## Authentication
 
-One token works everywhere: the MCP server validates the same RS256 tokens as
-the REST API, issued by `POST /api/v1/oauth/token` (client credentials grant).
-There is no separate MCP secret or MCP token type.
+One credential works everywhere: the MCP server accepts what the REST API
+accepts, checked by the same code. That is an [API key](api-reference.md#api-keys),
+which is what a client's configuration should hold, or an RS256 access token
+issued by `POST /api/v1/oauth/token`. There is no separate MCP secret or MCP
+token type.
 
 In insecure dev mode (`KRUXIAFLOW_INSECURE_DEV=true`) the MCP server accepts
 unauthenticated connections, matching the REST API and WebSocket surfaces.

@@ -239,3 +239,69 @@ impl AuthProvider for McpAuthAdapter {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kruxiaflow_oauth::{AuthConfig, PostgresAuthService, create_api_key, revoke_api_key};
+    use serial_test::serial;
+
+    // Serial: other tests in this binary change DATABASE_URL, which
+    // #[sqlx::test] reads as each test starts (see tools/control.rs).
+
+    fn adapter(pool: PgPool) -> McpAuthAdapter {
+        let config = AuthConfig {
+            rsa_private_key_pem: include_str!("../../../oauth/tests/private.pem").to_string(),
+            rsa_public_key_pem: Some(include_str!("../../../oauth/tests/public.pem").to_string()),
+            jwt_issuer: "test".to_string(),
+            jwt_audience: "test-api".to_string(),
+            token_ttl: 3600,
+        };
+        McpAuthAdapter {
+            auth_service: Arc::new(PostgresAuthService::new(pool, config).unwrap()),
+        }
+    }
+
+    /// An MCP client holds one fixed header: the credential it can keep is
+    /// an API key, and the MCP server accepts it as the REST API does.
+    #[sqlx::test(migrations = "../migrations")]
+    #[serial]
+    async fn test_mcp_accepts_an_api_key(pool: PgPool) {
+        let (record, key) = create_api_key(&pool, "claude-code", None).await.unwrap();
+
+        let info = adapter(pool).verify_token(key).await.unwrap();
+
+        assert_eq!(info.user_id.as_deref(), Some("api-key:claude-code"));
+        assert_eq!(info.token_unique_id, record.id.to_string());
+        assert!(info.expires_at.unwrap() > std::time::SystemTime::now());
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    #[serial]
+    async fn test_mcp_refuses_a_revoked_api_key(pool: PgPool) {
+        let (_, key) = create_api_key(&pool, "leaked", None).await.unwrap();
+        let adapter = adapter(pool.clone());
+        assert!(adapter.verify_token(key.clone()).await.is_ok());
+
+        revoke_api_key(&pool, "leaked").await.unwrap();
+
+        let refused = adapter.verify_token(key).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("Revoked token"),
+            "got {refused}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    #[serial]
+    async fn test_mcp_refuses_an_unknown_api_key(pool: PgPool) {
+        let unknown = format!("{}{}", kruxiaflow_oauth::API_KEY_PREFIX, "0".repeat(64));
+
+        let refused = adapter(pool).verify_token(unknown).await.unwrap_err();
+
+        assert!(
+            refused.to_string().contains("Unknown API key"),
+            "got {refused}"
+        );
+    }
+}

@@ -2413,6 +2413,19 @@ pub struct TokenResponse {
 - **Custom (MVP)**: Direct JWT signing using configured private key, PostgreSQL for user storage
 - Built-in workers can use same authentication flow or bypass (direct internal access)
 
+**API Keys**: a credential for a client that sends one fixed `Authorization` header and
+cannot renew a token (an MCP client's configuration, a script). A key is `kfk_` followed
+by 256 random bits in hex, sent as the Bearer value. `validate_token` tells a key from an
+access token by that prefix and looks the key up by its SHA-256 in `oauth_api_keys`, so
+every surface that authenticates a request (HTTP middleware, WebSocket handlers, MCP
+server) accepts keys with no code of its own. The lookup runs on every request: a
+revocation holds from the next request on every server, at the cost of one indexed query
+that an access token (verified by signature alone) does not need. Only the hash is
+stored. A request made with a key has the subject `api-key:<name>`, which is neither a
+client's nor a user's id, so a key cannot do what is reserved to clients (creating
+users). Keys are created, listed and revoked by `kruxiaflow api-key`, which writes to
+the database directly, as `seed-client` and `seed-user` do.
+
 **Insecure Dev Mode** (`KRUXIAFLOW_INSECURE_DEV` / `--insecure-dev`): a local-development
 escape hatch that removes the token requirement. All enforcement points (HTTP auth
 middleware and the WebSocket handlers) funnel through a single

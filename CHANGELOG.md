@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **API keys: a credential that a configuration file can hold (#101).** An
+  access token lasts 24 hours and its holder renews it. A client that sends
+  one fixed `Authorization` header cannot, so an MCP client configured with a
+  token lost access a day later. `kruxiaflow api-key create --name <name>`
+  prints a key (`kfk_...`) that is sent as the Bearer value and is accepted
+  wherever an access token is: the REST API, the WebSocket endpoints and the
+  MCP server. It works until `kruxiaflow api-key revoke --name <name>`, which
+  holds from the next request, or until its `--expires-in-days`.
+  `kruxiaflow api-key list` shows each key's name, status and dates. Only a
+  key's SHA-256 is stored, so it is shown once. A request made with a key has
+  the subject `api-key:<name>`; a key cannot create users. The commands write
+  to the database directly and need `DATABASE_URL`. A new migration adds the
+  `oauth_api_keys` table. See [API Keys](docs/api-reference.md#api-keys).
+
 ## [0.16.1] - 2026-12-24
 
 ### Fixed
