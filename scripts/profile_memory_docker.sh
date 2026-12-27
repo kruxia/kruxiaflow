@@ -103,7 +103,7 @@ docker compose exec -T postgres psql -U kruxiaflow -c "CREATE DATABASE kruxiaflo
 # Run migrations in Docker
 docker-compose run --rm profiling sh -c "cd /opt && sqlx migrate run --source migrations --database-url postgres://kruxiaflow:kruxiaflow_dev@postgres:5432/kruxiaflow_profiling"
 
-# Seed OAuth client (idempotent - skips if exists)
+# Seed OAuth client (idempotent: afterwards the client signs in with this secret)
 docker-compose run --rm profiling sh -c "cd /opt && cargo run --package kruxiaflow --bin kruxiaflow -- seed-client"
 
 echo -e "${GREEN}Database ready${NC}"

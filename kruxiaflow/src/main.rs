@@ -192,8 +192,10 @@ EXAMPLES:\n  \
         name = "seed-client",
         about = "Seed OAuth client credentials in database",
         long_about = "Seed OAuth client credentials for authentication\n\n\
-By default, skips seeding if the client already exists (idempotent).\n\
-Use --force to delete and re-create an existing client.\n\n\
+Afterwards the client signs in with the secret given (idempotent): a client\n\
+that does not exist is created, and one that exists with another secret has\n\
+its secret replaced, so the previous secret stops working.\n\
+Use --force to delete and re-create an existing client, with a new id.\n\n\
 EXAMPLES:\n  \
   kruxiaflow seed-client                              # Seed with env vars\n  \
   kruxiaflow seed-client --client-id my-app           # Override client ID\n  \

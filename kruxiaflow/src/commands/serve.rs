@@ -178,7 +178,9 @@ Example: kruxiaflow serve --migrate"
         env = "KRUXIAFLOW_SEED_CLIENT",
         help = "Seed OAuth client credentials before starting server",
         long_help = "Seed OAuth client credentials before starting the server.\n\
-Skips seeding if the client already exists (idempotent).\n\
+Creates the client if there is none. A client that exists with another\n\
+secret gets the configured one: the server's own worker signs in with it,\n\
+and the previous secret stops working.\n\
 Requires KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET.\n\n\
 Example: kruxiaflow serve --seed-client"
     )]
@@ -614,7 +616,8 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
                 )
             })?;
 
-            // Check if client exists and seed if not (idempotent)
+            // Afterwards the configured client signs in with the configured
+            // secret, whatever the database had (idempotent)
             seed_client::seed_oauth_client(&init_pool, client_id, client_secret, false).await?;
         }
 
