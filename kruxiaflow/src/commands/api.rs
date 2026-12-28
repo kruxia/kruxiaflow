@@ -42,22 +42,6 @@ Example: --bind 127.0.0.1"
     )]
     bind: Option<String>,
 
-    /// INSECURE: accept unauthenticated requests (local development only)
-    #[arg(
-        long,
-        env = "KRUXIAFLOW_INSECURE_DEV",
-        help = "INSECURE: accept unauthenticated requests as a synthetic dev principal (local development only)"
-    )]
-    insecure_dev: bool,
-
-    /// Allow insecure dev mode on a non-loopback bind address
-    #[arg(
-        long,
-        env = "KRUXIAFLOW_INSECURE_DEV_ALLOW_NONLOOPBACK",
-        help = "Allow --insecure-dev with a non-loopback bind (containers; publish ports to 127.0.0.1 on the host)"
-    )]
-    insecure_dev_allow_nonloopback: bool,
-
     /// Database connection pool sizing
     #[command(flatten)]
     db_pool: DbPoolArgs,
@@ -72,24 +56,10 @@ Example: --bind 127.0.0.1"
 
 pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Result<()> {
     // Build configuration from CLI args, env vars, and defaults
-    let config = ApiConfig::new(
-        database_url_global,
-        cmd.port,
-        cmd.bind,
-        cmd.insecure_dev,
-        cmd.insecure_dev_allow_nonloopback,
-    )?;
+    let config = ApiConfig::new(database_url_global, cmd.port, cmd.bind)?;
 
     // Log effective configuration (redacts secrets)
     config.log_config();
-
-    if config.insecure_dev {
-        tracing::warn!("===============================================================");
-        tracing::warn!("INSECURE DEV MODE ENABLED — unauthenticated requests are");
-        tracing::warn!("accepted and execute as the synthetic 'insecure-dev' principal.");
-        tracing::warn!("Local development only. NEVER enable this in production.");
-        tracing::warn!("===============================================================");
-    }
 
     // Initialize database connection pool
     tracing::info!("Connecting to database...");
@@ -191,7 +161,6 @@ pub async fn execute(cmd: ApiCommand, database_url_global: Option<String>) -> Re
         subscription_service,
         shutdown_token,
     )
-    .with_insecure_dev(config.insecure_dev)
     .with_activity_wake(activity_wake);
 
     // Spawn workflow event broadcast poller for WebSocket streaming
@@ -241,8 +210,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(8080),
             bind: Some("127.0.0.1".to_string()),
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -257,8 +224,6 @@ mod tests {
         let cmd = ApiCommand {
             port: None,
             bind: None,
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -275,8 +240,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(8080),
             bind: Some("127.0.0.1".to_string()),
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -304,8 +267,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(8080),
             bind: Some("127.0.0.1".to_string()),
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -338,8 +299,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(8181), // Use different port to avoid conflicts
             bind: Some("127.0.0.1".to_string()),
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -375,8 +334,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(8182),
             bind: Some("127.0.0.1".to_string()),
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -419,8 +376,6 @@ mod tests {
         let cmd = ApiCommand {
             port: Some(9999),
             bind: Some("256.256.256.256".to_string()), // Invalid IP to fail at bind
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             db_pool: DbPoolArgs::default(),
             event_wake: EventWakeArgs::default(),
             storage: StorageArgs::default(),
@@ -532,7 +487,7 @@ mod tests {
             std::env::remove_var("KRUXIAFLOW_API_BIND");
         }
 
-        let config = crate::config::ApiConfig::new(None, None, None, false, false).unwrap();
+        let config = crate::config::ApiConfig::new(None, None, None).unwrap();
         assert_eq!(config.port, 9090);
         assert_eq!(config.bind, "0.0.0.0"); // Default bind
 
@@ -552,7 +507,7 @@ mod tests {
             std::env::remove_var("KRUXIAFLOW_API_PORT");
         }
 
-        let config = crate::config::ApiConfig::new(None, None, None, false, false).unwrap();
+        let config = crate::config::ApiConfig::new(None, None, None).unwrap();
         assert_eq!(config.bind, "127.0.0.1");
         assert_eq!(config.port, 8080); // Default port
 
@@ -568,8 +523,6 @@ mod tests {
             Some("postgres://cli_host/db".to_string()),
             Some(3000),
             Some("10.0.0.1".to_string()),
-            false,
-            false,
         )
         .unwrap();
 
@@ -584,7 +537,6 @@ mod tests {
             database_url: "postgres://localhost/db".to_string(),
             port: 8080,
             bind: "0.0.0.0".to_string(),
-            insecure_dev: false,
         };
 
         assert_eq!(config.bind_address(), "0.0.0.0:8080");

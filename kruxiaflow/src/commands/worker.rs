@@ -277,8 +277,9 @@ pub async fn execute(mut cmd: WorkerCommand, database_url: String) -> Result<()>
         activity_timeout: Duration::from_secs(cmd.activity_timeout),
         heartbeat_interval: Duration::from_secs(cmd.heartbeat_interval),
         shutdown_timeout: Duration::from_secs(cmd.shutdown_timeout),
-        client_id: Some(cmd.client_id.clone()),
-        client_secret: cmd.client_secret.clone(),
+        client_id: cmd.client_id.clone(),
+        // `validate` has already refused a command without one
+        client_secret: cmd.client_secret.clone().unwrap_or_default(),
         wake: cmd.worker_wake.mode(),
         wake_poll_interval: cmd.worker_wake.poll_interval(),
     };

@@ -145,8 +145,8 @@ impl McpConfig {
         if let Some(ref bind) = self.http_bind {
             tracing::info!("  HTTP Bind: {}", bind);
         }
-        // Auth is handled by the AuthenticationService passed to spawn_mcp_server.
-        // When an auth service is provided, MCP uses the same RS256 tokens as the REST API.
+        // Auth is handled by the AuthenticationService passed to spawn_mcp_server:
+        // MCP takes the same tokens and API keys as the REST API.
     }
 }
 

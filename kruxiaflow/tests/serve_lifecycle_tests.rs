@@ -95,7 +95,7 @@ fn serve_boots_serves_health_and_shuts_down_gracefully() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kruxiaflow"))
         .args([
             "serve",
-            "--insecure-dev",
+            "--seed-client",
             "--no-worker",
             "--bind",
             "127.0.0.1",
@@ -107,7 +107,10 @@ fn serve_boots_serves_health_and_shuts_down_gracefully() {
         .env("DATABASE_URL", &db_url)
         .env("KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM", PRIVATE_KEY)
         .env("KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM", PUBLIC_KEY)
+        .env("KRUXIAFLOW_CLIENT_ID", "serve-lifecycle-test")
         .env("KRUXIAFLOW_CLIENT_SECRET", "serve-lifecycle-test")
+        // A server ignores the variable of the mode that was removed
+        .env("KRUXIAFLOW_INSECURE_DEV", "true")
         .env("KRUXIAFLOW_MCP_ENABLED", "false")
         .env_remove("KRUXIAFLOW_CACHE_PROVIDER") // default: noop
         .stdout(Stdio::null())
@@ -154,17 +157,22 @@ fn serve_boots_serves_health_and_shuts_down_gracefully() {
     // Service info is served without auth
     let (status, body) = http_get(port, "/api/v1/info").expect("info reachable");
     assert_eq!(status, 200, "info body: {body}");
-    assert!(body.contains("\"insecure_dev\":true"), "info body: {body}");
+    assert!(!body.contains("insecure_dev"), "info body: {body}");
 
-    // Boot a standalone worker against the running dev-mode server (its poll
-    // loop authenticates lazily; dev mode accepts credential-less polls) and
-    // drain it gracefully — this covers the `worker` launcher's execute +
-    // shutdown paths, which need a live API server.
+    // A request with no credential is refused, whatever the environment says
+    let (status, body) = http_get(port, "/api/v1/workflows").expect("api reachable");
+    assert_eq!(status, 401, "workflows body: {body}");
+
+    // Boot a standalone worker against the running server, with the client
+    // the server seeded, and drain it gracefully — this covers the `worker`
+    // launcher's execute + shutdown paths, which need a live API server.
     let mut worker = Command::new(env!("CARGO_BIN_EXE_kruxiaflow"))
         .args([
             "worker",
             "--api-url",
             &format!("http://127.0.0.1:{port}"),
+            "--client-id",
+            "serve-lifecycle-test",
             "--client-secret",
             "serve-lifecycle-test",
             "--shutdown-timeout",

@@ -74,8 +74,8 @@ pub async fn workflow_events_ws_handler(
     Query(params): Query<WorkflowEventParams>,
     State(state): State<AppState>,
 ) -> Result<Response, AppError> {
-    // Authenticate (token optional in insecure dev mode)
-    let claims = crate::middleware::authenticate_optional_token(
+    // Authenticate
+    let claims = crate::middleware::authenticate_token(
         &state,
         params.token.as_deref(),
         "Missing authentication token. Use ?token=<jwt> query parameter",

@@ -3,7 +3,7 @@
 //!
 //! Design: kruxiaflow-internal/docs/features/2026-07-18-dashboard.md — no Node
 //! build, no external assets, no state. The page itself is public; the cost
-//! endpoints it calls enforce API auth (credential-free under --insecure-dev).
+//! endpoints it calls enforce API auth.
 
 use axum::Router;
 use axum::response::Html;

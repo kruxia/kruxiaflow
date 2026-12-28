@@ -2413,16 +2413,27 @@ pub struct TokenResponse {
 - **Custom (MVP)**: Direct JWT signing using configured private key, PostgreSQL for user storage
 - Built-in workers can use same authentication flow or bypass (direct internal access)
 
-**Insecure Dev Mode** (`KRUXIAFLOW_INSECURE_DEV` / `--insecure-dev`): a local-development
-escape hatch that removes the token requirement. All enforcement points (HTTP auth
-middleware and the WebSocket handlers) funnel through a single
-`authenticate_optional_token` seam: a presented Bearer token is always validated
-normally; an absent credential yields a synthetic dev principal (`sub: insecure-dev`)
-only when the flag is on, and a 401 otherwise. Guard rails: startup refuses non-loopback
-bind addresses unless `KRUXIAFLOW_INSECURE_DEV_ALLOW_NONLOOPBACK` is also set (container
-deployments must publish ports bound to `127.0.0.1` on the host), a prominent startup
-warning is logged, and the flag is surfaced in `GET /health` and `GET /api/v1/info`
-(`insecure_dev: true`). Production behavior with the flag absent is unchanged.
+**API Keys**: a credential for a client that sends one fixed `Authorization` header and
+cannot renew a token (an MCP client's configuration, a script). A key is `kfk_` followed
+by 256 random bits in hex, sent as the Bearer value. `validate_token` tells a key from an
+access token by that prefix and looks the key up by its SHA-256 in `oauth_api_keys`, so
+every surface that authenticates a request (HTTP middleware, WebSocket handlers, MCP
+server) accepts keys with no code of its own. The lookup runs on every request: a
+revocation holds from the next request on every server, at the cost of one indexed query
+that an access token (verified by signature alone) does not need. Only the hash is
+stored. A request made with a key has the subject `api-key:<name>`, which is neither a
+client's nor a user's id, so a key cannot do what is reserved to clients (creating
+users). Keys are created, listed and revoked by `kruxiaflow api-key`, which writes to
+the database directly, as `seed-client` and `seed-user` do.
+
+**No Request Without a Credential**: all enforcement points (the HTTP auth middleware
+and the WebSocket handlers) go through one function, `authenticate_token`, and the MCP
+server through the same `validate_token`. A credential that is present is validated; one
+that is absent is a 401. No flag, variable or build lets a request in without a valid
+credential: local development signs in as a deployment does, with the client secret the
+compose file generates for each install and with API keys. (Before 0.17.0 an "insecure
+dev mode", `KRUXIAFLOW_INSECURE_DEV`, admitted requests with no credential. It was
+removed so that no deployed binary carries that path; a server ignores the variable.)
 
 Configuration:
 ```bash
@@ -3840,7 +3851,7 @@ spec:
 - `dashboard` - Built-in dashboard UI: a leaf assets crate whose self-contained
   HTML pages are embedded in the binary (`include_str!`, no Node build, no CDN
   assets) and mounted by `api` at `/dashboard` as a public route; the page's
-  data calls use the normal API auth (credential-free under dev mode). First
+  data calls use the normal API auth. First
   page: cost analytics. Dependency direction is `api → dashboard` so the same
   routes are served by `kruxiaflow serve`, `kruxiaflow api`, and tests.
 - Additional crates added as needed for distinct functionality

@@ -17,6 +17,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget check. A model's own row still wins. Pricing lookups
   (`CostCalculator::get_pricing`, `batch_get_pricing`) fall back to the `*`
   row; no schema change. See `docs/budget-configuration.md`.
+- **API keys: a credential that a configuration file can hold (#101).** An
+  access token lasts 24 hours and its holder renews it. A client that sends
+  one fixed `Authorization` header cannot, so an MCP client configured with a
+  token lost access a day later. `kruxiaflow api-key create --name <name>`
+  prints a key (`kfk_...`) that is sent as the Bearer value and is accepted
+  wherever an access token is: the REST API, the WebSocket endpoints and the
+  MCP server. It works until `kruxiaflow api-key revoke --name <name>`, which
+  holds from the next request, or until its `--expires-in-days`.
+  `kruxiaflow api-key list` shows each key's name, status and dates. Only a
+  key's SHA-256 is stored, so it is shown once. A request made with a key has
+  the subject `api-key:<name>`; a key cannot create users. The commands write
+  to the database directly and need `DATABASE_URL`. A new migration adds the
+  `oauth_api_keys` table. See [API Keys](docs/api-reference.md#api-keys).
+
+### Changed
+
+- **Insecure dev mode is removed (#103).** No flag, variable or build of
+  Kruxia Flow now lets a request in without a valid credential. The code that
+  did was in every binary that was deployed, and one variable turned it on for
+  the REST API, the WebSocket endpoints and the MCP server at once. Local
+  development signs in as a deployment does: the quick start creates an API
+  key, and the compose file generates the client secret (#101, #102).
+  - **What is gone:** `--insecure-dev` and `--insecure-dev-allow-nonloopback`
+    on `serve` and `api`; the `insecure-dev` principal, which could also
+    create users; the `insecure_dev` field of `GET /health` and
+    `GET /api/v1/info`, and the `insecure-dev` entry in the latter's
+    `features`; the dashboard's badge; the two variables in
+    `docker-compose.yml`; and the repository's `.mcp.json`, which had no
+    credential.
+  - **`KRUXIAFLOW_INSECURE_DEV` is ignored.** A server started with it set
+    requires a credential like any other, so requests that sent none now get
+    401. The command-line flags are refused as unknown arguments.
+  - **Upgrading a quick start install:** create an API key and send it as the
+    Bearer value, `docker compose exec -T kruxiaflow /kruxiaflow api-key
+    create --name <name>`. See [Credentials](docs/quickstart.md#credentials).
+    An MCP client's configuration needs the same header; see
+    [MCP Server](docs/mcp-server.md#connecting).
+  - **`kruxiaflow cost`** with no client credentials and no saved login now
+    stops with a message, before sending a request.
+  - **The MCP server** always authenticates. It used to start without
+    authentication in this mode.
+- **Rust worker SDK (`kruxiaflow-worker`): credentials are required (#103).**
+  A worker could run with no client id and secret, for a server in insecure
+  dev mode. This changes the crate's public API:
+  - `WorkerApiClient::new(api_url)` is removed; use
+    `WorkerApiClient::with_credentials(api_url, client_id, client_secret)`.
+  - `WorkerApiClient::get_token` returns `Result<String, ClientError>`, not
+    an `Option`.
+  - `WorkerConfig::client_id` and `client_secret` are `String`, not
+    `Option<String>`. `validate`, `from_env` and `Worker::build` answer
+    `ConfigError::MissingCredentials` when either is empty; it replaces
+    `ConfigError::PartialCredentials`.
+  - `ClientError::AuthRequired` is removed. A 401 that survives a token
+    refresh is `ClientError::Api { status: 401, .. }`, and refused
+    credentials are `ClientError::Auth`, as before.
+- **`docker-compose.yml` generates the client secret for each install (#102).**
+  Its default was `kruxiaflow-local-dev-secret`, published in this repository,
+  so every install that set no secret had a client anyone could sign in as,
+  kept safe only by the port's bind to `127.0.0.1`. The `keygen` one-shot now
+  writes a random secret to the keys volume on the first `up`, and the server
+  reads it from `KRUXIAFLOW_CLIENT_SECRET_FILE`. A `KRUXIAFLOW_CLIENT_SECRET`
+  you set is still used, in place of a generated one. Read the secret with
+  `docker compose run --rm keygen 'cat /keys/client_secret'`; see
+  [Credentials](docs/quickstart.md#credentials). **Upgrading:** an install
+  that was seeded with the published secret gets the generated one at its
+  first start with this file and this version's image, and the published
+  secret stops working there. Use this file with `kruxia/kruxiaflow` 0.17.0
+  or later: an older server leaves the client it finds as it is, and its
+  built-in worker then cannot sign in.
+- **Seeding a client makes its secret the one given (#102).**
+  `kruxiaflow seed-client` and `kruxiaflow serve --seed-client` used to skip a
+  client that existed, whatever its secret. A server started with a secret
+  other than the stored one then ran no built-in worker (every poll was
+  refused, and only the log said so), and the old secret went on working.
+  Seeding now replaces the secret of a client that has another, logs a
+  warning, and keeps the client's id. A client that has the secret given is
+  left as it is. `--force` still deletes the client and creates it again.
+  Access tokens issued before a secret is replaced stay valid until they
+  expire.
 
 ## [0.16.1] - 2026-12-24
 

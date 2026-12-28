@@ -1,6 +1,12 @@
 #!/bin/bash
 # Docker entrypoint script for Kruxia Flow profiling container
 
+# The client secret may come as a file: docker-compose.yml generates one for
+# each install and gives the server its path
+if [ -z "$KRUXIAFLOW_CLIENT_SECRET" ] && [ -f "${KRUXIAFLOW_CLIENT_SECRET_FILE:-}" ]; then
+    export KRUXIAFLOW_CLIENT_SECRET=$(cat "$KRUXIAFLOW_CLIENT_SECRET_FILE")
+fi
+
 # Load auth environment variables
 if [ -z "$KRUXIAFLOW_CLIENT_ID" ] || [ -z "$KRUXIAFLOW_CLIENT_SECRET" ]; then
     echo "Error: KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET must be set in the environment."
@@ -36,7 +42,7 @@ sqlx migrate run
 echo "Building Kruxia Flow profiling binary..."
 cargo build --profile profiling --features profiling
 
-# Seed the oauth client for profiling (idempotent - skips if exists)
+# Seed the oauth client for profiling (idempotent: afterwards the client signs in with this secret)
 target/profiling/kruxiaflow seed-client
 
 # Start memory monitoring in background

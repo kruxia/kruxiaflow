@@ -3,8 +3,8 @@
 // Design: kruxiaflow-internal/docs/features/2026-02-07-client-cli.md §cost and
 // kruxiaflow-internal/docs/implementation/2026-07-12-cost-visibility.md Phase 1.
 // Auth is OAuth2 client-credentials (KRUXIAFLOW_CLIENT_ID/SECRET) when set,
-// else the saved `kruxiaflow login` for the API URL; against a server running
-// with --insecure-dev no credentials are needed.
+// else the saved `kruxiaflow login` for the API URL. With neither, the command
+// stops before it sends a request.
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -31,11 +31,11 @@ pub struct CostCommand {
     )]
     pub api_url: String,
 
-    /// OAuth2 client ID (omit to use `kruxiaflow login`, or against --insecure-dev servers)
+    /// OAuth2 client ID (omit to use the login saved by `kruxiaflow login`)
     #[arg(long, env = "KRUXIAFLOW_CLIENT_ID", global = true)]
     pub client_id: Option<String>,
 
-    /// OAuth2 client secret (omit to use `kruxiaflow login`, or against --insecure-dev servers)
+    /// OAuth2 client secret (omit to use the login saved by `kruxiaflow login`)
     #[arg(
         long,
         env = "KRUXIAFLOW_CLIENT_SECRET",
@@ -263,10 +263,14 @@ struct CostAnalytics {
 // Authenticated API client
 // ---------------------------------------------------------------------------
 
+/// What the command says when it has no credential to send
+const NO_CREDENTIALS: &str = "No credentials. Run `kruxiaflow login`, or set \
+     KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET.";
+
 struct ApiClient {
     http: Client,
     api_url: String,
-    token: Option<String>,
+    token: String,
 }
 
 impl ApiClient {
@@ -278,15 +282,17 @@ impl ApiClient {
         let api_url = cmd.api_url.trim_end_matches('/').to_string();
 
         // Client credentials win when set; otherwise use the saved
-        // `kruxiaflow login` for this server; otherwise go unauthenticated
-        // (works against --insecure-dev servers)
+        // `kruxiaflow login` for this server. Every request needs a
+        // credential, so with neither there is nothing to send.
         let token = match (&cmd.client_id, &cmd.client_secret) {
-            (Some(id), Some(secret)) => Some(obtain_token(&http, &api_url, id, secret).await?),
-            (None, None) => super::login::stored_login_token(&http, &api_url).await?,
+            (Some(id), Some(secret)) => obtain_token(&http, &api_url, id, secret).await?,
+            (None, None) => super::login::stored_login_token(&http, &api_url)
+                .await?
+                .ok_or_else(|| anyhow!(NO_CREDENTIALS))?,
             _ => {
                 return Err(anyhow!(
                     "--client-id and --client-secret must be provided together \
-                     (or neither, to use `kruxiaflow login` or an --insecure-dev server)"
+                     (or neither, to use the login saved by `kruxiaflow login`)"
                 ));
             }
         };
@@ -304,9 +310,7 @@ impl ApiClient {
         if !query.is_empty() {
             request = request.query(query);
         }
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
+        request = request.bearer_auth(&self.token);
 
         let response = request
             .send()
@@ -315,9 +319,8 @@ impl ApiClient {
 
         match response.status() {
             StatusCode::UNAUTHORIZED => Err(anyhow!(
-                "Authentication required. Run `kruxiaflow login`, or set \
-                 KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET \
-                 (or run the server with --insecure-dev)."
+                "The server refused the credentials. Run `kruxiaflow login`, or \
+                 set KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET."
             )),
             StatusCode::NOT_FOUND => Err(anyhow!("Not found: {}", path)),
             status if !status.is_success() => {
@@ -1098,11 +1101,25 @@ mod tests {
         CostCommand {
             command: sub,
             api_url: api_url.to_string(),
-            client_id: None,
-            client_secret: None,
+            client_id: Some("cost-test".to_string()),
+            client_secret: Some("secret".to_string()),
             format: format.to_string(),
             timeout: 5,
         }
+    }
+
+    /// A mock server that answers the sign-in every command starts with
+    async fn mock_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "cost-test-token"})),
+            )
+            .mount(&server)
+            .await;
+        server
     }
 
     fn summary_json(with_budget: bool) -> serde_json::Value {
@@ -1269,6 +1286,34 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn connect_without_credentials_or_a_saved_login_sends_nothing() {
+        // A config directory that does not exist: no saved login for any server
+        let config_home =
+            std::env::temp_dir().join(format!("kruxiaflow-no-login-{}", Uuid::now_v7()));
+        let _guard = crate::test_env::EnvVarGuard::new("XDG_CONFIG_HOME");
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &config_home) };
+
+        let server = MockServer::start().await;
+        let cmd = CostCommand {
+            command: workflow_sub(false),
+            api_url: server.uri(),
+            client_id: None,
+            client_secret: None,
+            format: "table".to_string(),
+            timeout: 1,
+        };
+        let err = match ApiClient::connect(&cmd).await {
+            Ok(_) => panic!("expected a command with no credentials to stop"),
+            Err(e) => e,
+        };
+
+        assert!(err.to_string().contains("No credentials"), "{err}");
+        assert!(err.to_string().contains("kruxiaflow login"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn connect_obtains_token_with_credentials() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1289,7 +1334,7 @@ mod tests {
             timeout: 5,
         };
         let client = ApiClient::connect(&cmd).await.unwrap();
-        assert_eq!(client.token.as_deref(), Some("tok-123"));
+        assert_eq!(client.token, "tok-123");
         assert!(!client.api_url.ends_with('/'));
     }
 
@@ -1338,11 +1383,15 @@ mod tests {
         let client = ApiClient {
             http: Client::new(),
             api_url: server.uri(),
-            token: Some("tok".to_string()),
+            token: "tok".to_string(),
         };
 
         let unauthorized = client.get_raw("/unauthorized", &[]).await.unwrap_err();
-        assert!(unauthorized.to_string().contains("Authentication required"));
+        assert!(
+            unauthorized
+                .to_string()
+                .contains("The server refused the credentials")
+        );
 
         let missing = client.get_raw("/missing", &[]).await.unwrap_err();
         assert!(missing.to_string().contains("Not found"));
@@ -1366,12 +1415,12 @@ mod tests {
     }
 
     // =========================================================================
-    // execute() end-to-end against a mock server (dev-mode: no credentials)
+    // execute() end-to-end against a mock server
     // =========================================================================
 
     #[tokio::test]
     async fn workflow_report_table_json_csv() {
-        let server = MockServer::start().await;
+        let server = mock_server().await;
         mock_workflow_endpoints(&server, true).await;
 
         for format in ["table", "json", "csv"] {
@@ -1384,7 +1433,7 @@ mod tests {
 
     #[tokio::test]
     async fn workflow_report_without_budget_or_status() {
-        let server = MockServer::start().await;
+        let server = mock_server().await;
         mock_workflow_endpoints(&server, false).await;
         // Status endpoint 500s for one workflow id variant: informational only.
         // (mock_workflow_endpoints already mounted a healthy one; verify the
@@ -1395,7 +1444,7 @@ mod tests {
 
     #[tokio::test]
     async fn analytics_report_all_formats_and_groups() {
-        let server = MockServer::start().await;
+        let server = mock_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/cost/analytics"))
             .and(query_param("group_by", "provider"))
@@ -1432,7 +1481,7 @@ mod tests {
 
     #[tokio::test]
     async fn top_report_workflows_and_definitions() {
-        let server = MockServer::start().await;
+        let server = mock_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/cost/analytics"))
             .respond_with(ResponseTemplate::new(200).set_body_json(analytics_json(false)))
@@ -1460,7 +1509,7 @@ mod tests {
 
     #[tokio::test]
     async fn export_csv_to_stdout_and_file() {
-        let server = MockServer::start().await;
+        let server = mock_server().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/cost/analytics"))
             .and(query_param("group_by", "day"))

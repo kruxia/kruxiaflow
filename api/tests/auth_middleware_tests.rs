@@ -716,3 +716,92 @@ vnv7KLhLAgMBAAECggEBAK5nD8vXl6D0s5N8OlNJxK7Y8TJ8LHxWbKqxhU8gSVCL
         }
     }
 }
+
+// ============================================================================
+// API Key Tests
+// ============================================================================
+
+fn bearer(value: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("Bearer {}", value)).unwrap()
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_auth_middleware_accepts_an_api_key(pool: PgPool) {
+    let (_, key) = kruxiaflow_oauth::create_api_key(&pool, "claude-code", None)
+        .await
+        .unwrap();
+    let server = setup_test_server(pool).await;
+
+    let response = server
+        .get("/api/v1/protected")
+        .add_header(HeaderName::from_static("authorization"), bearer(&key))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+    let body: serde_json::Value = response.json();
+    assert_eq!(body["subject"], "api-key:claude-code");
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_auth_middleware_rejects_a_revoked_api_key(pool: PgPool) {
+    let (_, key) = kruxiaflow_oauth::create_api_key(&pool, "leaked", None)
+        .await
+        .unwrap();
+    let server = setup_test_server(pool.clone()).await;
+    let request = || {
+        server
+            .get("/api/v1/protected")
+            .add_header(HeaderName::from_static("authorization"), bearer(&key))
+    };
+    assert_eq!(request().await.status_code(), StatusCode::OK);
+
+    kruxiaflow_oauth::revoke_api_key(&pool, "leaked")
+        .await
+        .unwrap();
+
+    let response = request().await;
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert!(
+        response.text().contains("Revoked token"),
+        "{}",
+        response.text()
+    );
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_auth_middleware_rejects_an_unknown_api_key(pool: PgPool) {
+    let server = setup_test_server(pool).await;
+    let unknown = format!("{}{}", kruxiaflow_oauth::API_KEY_PREFIX, "0".repeat(64));
+
+    let response = server
+        .get("/api/v1/protected")
+        .add_header(HeaderName::from_static("authorization"), bearer(&unknown))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    assert!(
+        response.text().contains("Unknown API key"),
+        "{}",
+        response.text()
+    );
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn test_an_api_key_cannot_create_users(pool: PgPool) {
+    let (_, key) = kruxiaflow_oauth::create_api_key(&pool, "not-a-client", None)
+        .await
+        .unwrap();
+    let server = setup_test_server(pool).await;
+
+    let response = server
+        .post("/api/v1/oauth/users")
+        .add_header(HeaderName::from_static("authorization"), bearer(&key))
+        .json(&json!({
+            "username": "made-by-a-key",
+            "email": "made-by-a-key@example.com",
+            "password": "a-long-enough-password"
+        }))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::FORBIDDEN);
+}
