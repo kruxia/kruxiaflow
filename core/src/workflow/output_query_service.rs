@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::WorkflowStatus;
 use crate::orchestrator::WorkflowActivityStatus;
 use crate::storage::{FileMetadata, StorageError, WorkflowStorage};
+use crate::workflow::ActivityOutput;
 
 /// Output query service error
 #[derive(Debug, Error)]
@@ -68,6 +69,76 @@ impl From<FileMetadata> for FileInfo {
     }
 }
 
+/// One finished round of an `iteration_scoped` activity
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IterationOutput {
+    /// Round number, 0-based
+    pub iteration: u32,
+    /// The round's outputs by name. An output the round didn't return is absent
+    pub outputs: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The parts of a stored activity state that hold its loop history
+#[derive(Deserialize)]
+struct IterationHistory {
+    #[serde(default)]
+    iteration: u32,
+    #[serde(default)]
+    iteration_outputs: Option<HashMap<String, Vec<serde_json::Value>>>,
+    #[serde(default)]
+    iteration_output_rounds: Option<HashMap<String, Vec<u32>>>,
+}
+
+/// Every finished round of an `iteration_scoped` activity, in order, or `None`
+/// for an activity that keeps no history.
+fn iterations_from_state(
+    activity_json: &serde_json::Value,
+    status: WorkflowActivityStatus,
+) -> OutputQueryResult<Option<Vec<IterationOutput>>> {
+    let deserialization_error =
+        |e: serde_json::Error| OutputQueryError::DeserializationError(e.to_string());
+    let history = IterationHistory::deserialize(activity_json).map_err(deserialization_error)?;
+    let Some(values_by_name) = history.iteration_outputs else {
+        return Ok(None);
+    };
+
+    let mut rounds: Vec<IterationOutput> = (0..history.iteration)
+        .map(|iteration| IterationOutput {
+            iteration,
+            outputs: serde_json::Map::new(),
+        })
+        .collect();
+
+    // Outside a loop the engine archives nothing: the one run is the history
+    if rounds.is_empty() && status == WorkflowActivityStatus::Completed {
+        let outputs: Vec<ActivityOutput> = match activity_json.get("outputs") {
+            Some(outputs) if !outputs.is_null() => {
+                Vec::deserialize(outputs).map_err(deserialization_error)?
+            }
+            _ => Vec::new(),
+        };
+        return Ok(Some(vec![IterationOutput {
+            iteration: 0,
+            outputs: outputs.into_iter().map(|o| (o.name, o.value)).collect(),
+        }]));
+    }
+
+    let recorded = history.iteration_output_rounds.unwrap_or_default();
+    for (name, values) in values_by_name {
+        let value_rounds = recorded.get(&name);
+        for (position, value) in values.into_iter().enumerate() {
+            // State saved before rounds were recorded: count from the first
+            let round = value_rounds
+                .and_then(|r| r.get(position))
+                .map_or(position, |r| *r as usize);
+            if let Some(entry) = rounds.get_mut(round) {
+                entry.outputs.insert(name.clone(), value);
+            }
+        }
+    }
+    Ok(Some(rounds))
+}
+
 /// Activity output with cost and file information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityOutputResult {
@@ -75,6 +146,14 @@ pub struct ActivityOutputResult {
     pub activity_key: String,
     pub status: WorkflowActivityStatus,
     pub output: Option<serde_json::Value>,
+    /// Every finished round of an `iteration_scoped` activity, in order. Only
+    /// when asked for, and `None` for other activities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<IterationOutput>>,
+    /// The workflow's status, when iterations were asked for: more rounds can
+    /// follow until the workflow has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_status: Option<WorkflowStatus>,
     pub cost_usd: Decimal,
     pub completed_at: Option<DateTime<Utc>>,
     pub files: Vec<FileInfo>,
@@ -119,10 +198,15 @@ impl OutputQueryService {
     ///
     /// Returns activity output with cost information and file list.
     /// Returns error if activity doesn't exist or is not completed.
+    ///
+    /// With `include_iterations`, an `iteration_scoped` activity also returns
+    /// its finished rounds, whatever its status: a looping activity is pending
+    /// between rounds, and one that failed keeps the rounds before the failure.
     pub async fn get_activity_output(
         &self,
         workflow_id: Uuid,
         activity_key: &str,
+        include_iterations: bool,
         storage: &dyn WorkflowStorage,
     ) -> OutputQueryResult<ActivityOutputResult> {
         // Query workflow and activity state
@@ -168,8 +252,14 @@ impl OutputQueryService {
             serde_json::from_value(serde_json::Value::String(status_str.to_string()))
                 .map_err(|e| OutputQueryError::DeserializationError(e.to_string()))?;
 
-        // Check if activity is completed
-        if status != WorkflowActivityStatus::Completed {
+        let iterations = if include_iterations {
+            iterations_from_state(&activity_json, status)?
+        } else {
+            None
+        };
+
+        // Only a loop history can be read before the activity has completed
+        if status != WorkflowActivityStatus::Completed && iterations.is_none() {
             return Err(OutputQueryError::ActivityNotCompleted(
                 activity_key.to_string(),
             ));
@@ -177,6 +267,10 @@ impl OutputQueryService {
 
         // Extract output
         let output = activity_json.get("outputs").cloned();
+        let workflow_status = include_iterations
+            .then(|| serde_json::from_value(serde_json::Value::String(row.status)))
+            .transpose()
+            .map_err(|e| OutputQueryError::DeserializationError(e.to_string()))?;
 
         // Extract completed_at
         let completed_at = activity_json
@@ -198,6 +292,8 @@ impl OutputQueryService {
             activity_key: activity_key.to_string(),
             status,
             output,
+            iterations,
+            workflow_status,
             cost_usd: row.cost_usd,
             completed_at,
             files,
@@ -391,6 +487,52 @@ mod tests {
         }
 
         Ok(all_keys.difference(&has_dependents).cloned().collect())
+    }
+
+    fn rounds(state: serde_json::Value, status: WorkflowActivityStatus) -> serde_json::Value {
+        json!(iterations_from_state(&state, status).unwrap())
+    }
+
+    #[test]
+    fn test_iterations_before_the_first_round_ends() {
+        let state = json!({"iteration": 0, "iteration_outputs": {}});
+        assert_eq!(rounds(state, WorkflowActivityStatus::Pending), json!([]));
+    }
+
+    #[test]
+    fn test_iterations_of_a_scoped_activity_outside_a_loop() {
+        // The engine archives nothing for it; its one run is the history
+        let state = json!({
+            "iteration": 0,
+            "iteration_outputs": {},
+            "outputs": [{"name": "result", "type": "value", "value": 42}]
+        });
+        assert_eq!(
+            rounds(state, WorkflowActivityStatus::Completed),
+            json!([{"iteration": 0, "outputs": {"result": 42}}])
+        );
+    }
+
+    #[test]
+    fn test_iterations_from_state_saved_without_round_numbers() {
+        let state = json!({"iteration": 2, "iteration_outputs": {"result": ["a", "b"]}});
+        assert_eq!(
+            rounds(state, WorkflowActivityStatus::Completed),
+            json!([
+                {"iteration": 0, "outputs": {"result": "a"}},
+                {"iteration": 1, "outputs": {"result": "b"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn test_iterations_absent_without_a_history() {
+        let state = json!({"iteration": 3, "outputs": []});
+        assert!(
+            iterations_from_state(&state, WorkflowActivityStatus::Completed)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -685,6 +827,8 @@ mod tests {
             activity_key: "step1".to_string(),
             status: WorkflowActivityStatus::Completed,
             output: Some(json!({"answer": 42})),
+            iterations: None,
+            workflow_status: None,
             cost_usd: rust_decimal::Decimal::new(50, 4),
             completed_at: None,
             files: vec![],

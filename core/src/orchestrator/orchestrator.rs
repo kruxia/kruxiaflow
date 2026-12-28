@@ -4116,6 +4116,7 @@ mod tests {
                         last_error: None,
                         accumulated_cost_usd: Decimal::ZERO,
                         iteration: 0,
+                        iteration_output_rounds: None,
                         iteration_outputs: None,
                         signal_data: None,
                         completion_seq: 0,
@@ -4448,6 +4449,7 @@ mod tests {
                 last_error: None,
                 accumulated_cost_usd: Decimal::new(150, 2), // $1.50
                 iteration: 2,
+                iteration_output_rounds: None,
                 iteration_outputs: Some({
                     let mut map = HashMap::new();
                     map.insert(
@@ -5194,6 +5196,7 @@ mod tests {
                 last_error: Some("something went wrong".to_string()),
                 accumulated_cost_usd: Decimal::new(250, 4), // $0.0250
                 iteration: 0,
+                iteration_output_rounds: None,
                 iteration_outputs: None,
                 signal_data: None,
                 completion_seq: 0,

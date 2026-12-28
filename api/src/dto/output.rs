@@ -98,6 +98,27 @@ impl From<kruxiaflow_core::workflow::FileInfo> for FileInfo {
     }
 }
 
+/// One finished round of an `iteration_scoped` activity
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct IterationOutput {
+    /// Round number, 0-based
+    #[schema(example = 0)]
+    pub iteration: u32,
+
+    /// The round's outputs by name. An output the round didn't return is absent
+    #[schema(value_type = Object, example = json!({"result": {"content": "First section, rewritten"}}))]
+    pub outputs: serde_json::Map<String, serde_json::Value>,
+}
+
+impl From<kruxiaflow_core::workflow::IterationOutput> for IterationOutput {
+    fn from(round: kruxiaflow_core::workflow::IterationOutput) -> Self {
+        Self {
+            iteration: round.iteration,
+            outputs: round.outputs,
+        }
+    }
+}
+
 /// Response for GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/output
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GetActivityOutputResponse {
@@ -109,13 +130,27 @@ pub struct GetActivityOutputResponse {
     #[schema(example = "analyze_document")]
     pub activity_key: String,
 
-    /// Activity status (will be "completed")
+    /// Activity status. Always "completed" unless `iterations=all` was asked
+    /// for, which also answers for a loop activity that is between rounds or
+    /// has failed
     #[schema(value_type = String, example = "completed")]
     pub status: WorkflowActivityStatus,
 
-    /// Activity output (JSON value)
-    #[schema(example = json!({"summary": "Document analysis complete", "categories": ["finance", "legal"], "confidence": 0.95}))]
+    /// Activity outputs: a list of `{name, type, value}`. For a loop activity,
+    /// those of the latest finished round
+    #[schema(example = json!([{"name": "result", "type": "value", "value": {"summary": "Document analysis complete", "confidence": 0.95}}]))]
     pub output: Option<serde_json::Value>,
+
+    /// Every finished round of an `iteration_scoped` activity, in order. Only
+    /// with `iterations=all`, and absent for other activities
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<IterationOutput>>,
+
+    /// The workflow's status, only with `iterations=all`. More rounds can
+    /// follow until the workflow has ended
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, example = "running")]
+    pub workflow_status: Option<kruxiaflow_core::WorkflowStatus>,
 
     /// Total cost in USD for this activity
     #[schema(example = "0.0023")]
@@ -136,6 +171,10 @@ impl From<kruxiaflow_core::workflow::ActivityOutputResult> for GetActivityOutput
             activity_key: result.activity_key,
             status: result.status,
             output: result.output,
+            iterations: result
+                .iterations
+                .map(|rounds| rounds.into_iter().map(IterationOutput::from).collect()),
+            workflow_status: result.workflow_status,
             cost_usd: result.cost_usd,
             completed_at: result.completed_at,
             files: result.files.into_iter().map(FileInfo::from).collect(),
@@ -304,6 +343,8 @@ mod tests {
             activity_key: "analyze".to_string(),
             status: WorkflowActivityStatus::Completed,
             output: Some(serde_json::json!({"summary": "done"})),
+            iterations: None,
+            workflow_status: None,
             cost_usd: Decimal::from_str("0.01").unwrap(),
             completed_at: Some(Utc::now()),
             files: vec![kruxiaflow_core::workflow::FileInfo {

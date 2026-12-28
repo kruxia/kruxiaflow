@@ -6,6 +6,7 @@ use kruxiaflow_core::orchestrator::{
     workflow_state::{WorkflowActivityStatus, load_materialized_state},
 };
 use kruxiaflow_core::queue::{PostgresQueue, QueueConfig};
+use kruxiaflow_core::workflow::OutputQueryService;
 use kruxiaflow_core::workflow::{
     ActivityDefinition, ActivityRelationship, ActivitySettings, BudgetAction, BudgetSettings,
     WorkflowDefinition,
@@ -860,9 +861,12 @@ async fn test_loop_pattern_1_fixed_iterations(pool: PgPool) {
                 workflow_id,
                 event_type: WorkflowEventType::ActivityCompleted,
                 activity_key: Some("newsletter".to_string()),
-                payload: json!({
-                    "outputs": { "issue": format!("issue_{}", i) }
-                }),
+                // Only round 1 returns a `note`
+                payload: if i == 1 {
+                    json!({ "outputs": { "issue": "issue_1", "note": "late" } })
+                } else {
+                    json!({ "outputs": { "issue": format!("issue_{}", i) } })
+                },
                 iteration: Some(i),
             })
             .await
@@ -884,6 +888,28 @@ async fn test_loop_pattern_1_fixed_iterations(pool: PgPool) {
                 .await
                 .unwrap();
         }
+
+        // The finished rounds are readable while the loop still runs, each
+        // output with the round it came from
+        let result = OutputQueryService::new(pool.clone())
+            .get_activity_output(
+                workflow_id,
+                "newsletter",
+                true,
+                &kruxiaflow_core::PostgresStorage::new(pool.clone()),
+            )
+            .await
+            .unwrap();
+        let expected = [
+            json!({"iteration": 0, "outputs": {"issue": "issue_0"}}),
+            json!({"iteration": 1, "outputs": {"issue": "issue_1", "note": "late"}}),
+            json!({"iteration": 2, "outputs": {"issue": "issue_2"}}),
+        ];
+        let finished = i as usize + 1;
+        assert_eq!(json!(result.iterations), json!(expected[..finished]));
+        let ended = finished == expected.len();
+        assert_eq!(result.workflow_status.unwrap().is_terminal(), ended);
+        assert_eq!(result.status == WorkflowActivityStatus::Completed, ended);
     }
 
     // Verify exactly 3 iterations completed

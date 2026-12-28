@@ -96,7 +96,9 @@ fn default_limit() -> Option<i64> {
         \n\
         When to use: After a workflow completes or an activity finishes, to \
         retrieve intermediate or final results. The activity must be in \
-        'completed' status.",
+        'completed' status. For an iteration_scoped loop activity, set \
+        include_iterations to also get every finished round, even while the loop \
+        runs or after the activity failed. A long loop's history can be large.",
     read_only_hint = true,
     idempotent_hint = true
 )]
@@ -107,6 +109,12 @@ pub struct GetActivityOutput {
 
     /// Key of the activity (as defined in the workflow YAML)
     pub activity_key: String,
+
+    /// Also return `iterations`, every finished round of an iteration_scoped
+    /// activity, and `workflow_status`: more rounds can follow until the
+    /// workflow has ended. Default false.
+    #[serde(default)]
+    pub include_iterations: Option<bool>,
 }
 
 // ============================================================================
@@ -382,7 +390,12 @@ pub async fn run_get_activity_output(
     let svc = kruxiaflow_core::workflow::OutputQueryService::new(pool.clone());
 
     match svc
-        .get_activity_output(workflow_id, &params.activity_key, &storage)
+        .get_activity_output(
+            workflow_id,
+            &params.activity_key,
+            params.include_iterations.unwrap_or(false),
+            &storage,
+        )
         .await
     {
         Ok(result) => {
@@ -399,7 +412,7 @@ pub async fn run_get_activity_output(
                 })
                 .collect();
 
-            text_response(&serde_json::json!({
+            let mut response = serde_json::json!({
                 "workflow_id": result.workflow_id.to_string(),
                 "activity_key": result.activity_key,
                 "status": result.status,
@@ -407,7 +420,14 @@ pub async fn run_get_activity_output(
                 "cost_usd": result.cost_usd.to_f64().unwrap_or(0.0),
                 "completed_at": result.completed_at.map(|t| t.to_rfc3339()),
                 "files": files,
-            }))
+            });
+            if let Some(rounds) = result.iterations {
+                response["iterations"] = serde_json::json!(rounds);
+            }
+            if let Some(status) = result.workflow_status {
+                response["workflow_status"] = serde_json::json!(status);
+            }
+            text_response(&response)
         }
         Err(kruxiaflow_core::workflow::OutputQueryError::WorkflowNotFound(_)) => {
             error_response(&serde_json::json!({

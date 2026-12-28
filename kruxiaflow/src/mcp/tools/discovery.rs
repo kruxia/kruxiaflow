@@ -1383,6 +1383,7 @@ activities:
                     last_error: None,
                     accumulated_cost_usd: rust_decimal::Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     // only the step with output has completed

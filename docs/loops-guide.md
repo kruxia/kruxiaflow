@@ -282,6 +282,8 @@ activities:
 
 Activities marked with `iteration_scoped: true` store their outputs as arrays, with one entry per iteration. This allows downstream activities to access the entire history of results.
 
+Over the REST API, `GET /api/v1/workflows/{id}/activities/{key}/output?iterations=all` returns every finished round with its number, while the loop runs as well as afterwards (see the [API Reference](api-reference.md#get-activity-output)).
+
 ### Storage Format
 
 Outputs are grouped by name as arrays:
@@ -293,6 +295,8 @@ Outputs are grouped by name as arrays:
 ```
 
 This format directly matches template access patterns (no transformation needed).
+
+A round that doesn't return an output adds no entry for it, so in a template an output's list can be shorter than the number of rounds. The REST API's `iterations` keeps each value with the round it came from.
 
 ### When to Use Iteration-Scoped
 
@@ -891,17 +895,24 @@ RUST_LOG=kruxiaflow_core::orchestrator=debug,kruxiaflow_core::workflow=debug
 
 ### Check Iteration State
 
-Query workflow state to inspect loop progress:
+Read an `iteration_scoped` activity's finished rounds over the REST API, whether it's still looping, failed or done:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:8080/api/v1/workflows/<workflow-id>/activities/<activity-key>/output?iterations=all"
+```
+
+Or query the workflow state for every activity's progress:
 
 ```sql
 SELECT
-  key,
-  status,
-  iteration,
-  accumulated_cost_usd,
-  iteration_outputs
-FROM workflows
-WHERE workflow_id = '<workflow-id>';
+  a.key,
+  a.value->>'status' AS status,
+  a.value->>'iteration' AS iteration,
+  a.value->>'accumulated_cost_usd' AS accumulated_cost_usd,
+  a.value->'iteration_outputs' AS iteration_outputs
+FROM workflows w, jsonb_each(w.activities) AS a
+WHERE w.id = '<workflow-id>';
 ```
 
 ### Common Debug Scenarios

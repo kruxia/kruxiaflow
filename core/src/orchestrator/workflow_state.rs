@@ -59,6 +59,13 @@ pub struct ActivityState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iteration_outputs: Option<HashMap<String, Vec<Value>>>,
 
+    /// The loop round (0-based) each entry of `iteration_outputs` came from:
+    /// same keys, same positions. A round that left an output out has no entry
+    /// for it, so a value's position alone doesn't give its round. `None` in
+    /// state saved before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration_output_rounds: Option<HashMap<String, Vec<u32>>>,
+
     /// Signal data received when activity was signaled (only for activities with wait_for_signal)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_data: Option<Value>,
@@ -111,11 +118,14 @@ impl ActivityState {
     pub fn archive_iteration_outputs(&mut self, current_outputs: Vec<ActivityOutput>) {
         // Only archive if iteration_outputs is initialized (iteration_scoped activities)
         if let Some(history) = &mut self.iteration_outputs {
+            let rounds = self.iteration_output_rounds.get_or_insert_default();
             for output in current_outputs {
-                history
-                    .entry(output.name.clone())
-                    .or_insert_with(Vec::new)
-                    .push(output.value);
+                let values = history.entry(output.name.clone()).or_default();
+                let value_rounds = rounds.entry(output.name).or_default();
+                // Values archived before rounds were recorded count from 0
+                value_rounds.extend(value_rounds.len() as u32..values.len() as u32);
+                value_rounds.push(self.iteration);
+                values.push(output.value);
             }
         }
     }
@@ -341,6 +351,7 @@ pub async fn initialize_workflow_state(
                 accumulated_cost_usd: Decimal::ZERO,
                 iteration: 0,
                 // Initialize iteration_outputs for iteration_scoped activities
+                iteration_output_rounds: None,
                 iteration_outputs: if activity.iteration_scoped {
                     Some(HashMap::new())
                 } else {
@@ -653,6 +664,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::from(5),
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: Some(HashMap::new()),
             signal_data: None,
             completion_seq: 0,
@@ -681,6 +693,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: Some(HashMap::new()),
             signal_data: None,
             completion_seq: 0,
@@ -708,6 +721,31 @@ mod tests {
     }
 
     #[test]
+    fn test_archive_records_the_round_of_each_output() {
+        // State saved before rounds were recorded, two rounds in
+        let mut state: ActivityState = serde_json::from_value(json!({
+            "key": "test",
+            "status": "completed",
+            "outputs": null,
+            "error": null,
+            "started_at": null,
+            "completed_at": null,
+            "iteration": 2,
+            "iteration_outputs": {"result": ["a", "b"]}
+        }))
+        .unwrap();
+        let value = |name: &str, v: &str| ActivityOutput::value(name.to_string(), json!(v));
+
+        state.archive_iteration_outputs(vec![value("error", "oops")]);
+        state.increment_iteration();
+        state.archive_iteration_outputs(vec![value("result", "d")]);
+
+        let rounds = state.iteration_output_rounds.unwrap();
+        assert_eq!(rounds["result"], vec![0, 1, 3]);
+        assert_eq!(rounds["error"], vec![2]);
+    }
+
+    #[test]
     fn test_get_latest_output_value() {
         let mut state = ActivityState {
             key: "test".to_string(),
@@ -720,6 +758,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: Some(HashMap::new()),
             signal_data: None,
             completion_seq: 0,
@@ -751,6 +790,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: Some(HashMap::new()),
             signal_data: None,
             completion_seq: 0,
@@ -782,6 +822,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None, // Not iteration-scoped
             signal_data: None,
             completion_seq: 0,
@@ -823,6 +864,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -870,6 +912,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -917,6 +960,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -963,6 +1007,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1011,6 +1056,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1058,6 +1104,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1109,6 +1156,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1158,6 +1206,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1322,6 +1371,7 @@ mod tests {
                     last_error: None,
                     accumulated_cost_usd: Decimal::ZERO,
                     iteration: 0,
+                    iteration_output_rounds: None,
                     iteration_outputs: None,
                     signal_data: None,
                     completion_seq: 0,
@@ -1391,6 +1441,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None,
             signal_data: None,
             completion_seq: 0,
@@ -1414,6 +1465,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None,
             signal_data: None,
             completion_seq: 0,
@@ -1439,6 +1491,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None,
             signal_data: None,
             completion_seq: 0,
@@ -1491,6 +1544,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None, // Not iteration-scoped
             signal_data: None,
             completion_seq: 0,
@@ -1519,6 +1573,7 @@ mod tests {
             last_error: None,
             accumulated_cost_usd: Decimal::ZERO,
             iteration: 0,
+            iteration_output_rounds: None,
             iteration_outputs: None,
             signal_data: None,
             completion_seq: 0,

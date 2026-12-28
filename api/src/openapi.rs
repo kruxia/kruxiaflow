@@ -1,6 +1,6 @@
 use crate::dto::{
     ActivityOutputSummary, DeleteWorkflowFilesResponse, FileInfo, GetActivityOutputResponse,
-    GetWorkflowOutputResponse, UploadActivityFileResponse,
+    GetWorkflowOutputResponse, IterationOutput, UploadActivityFileResponse,
 };
 use crate::error::{ApiError, ApiErrorResponse, ErrorCode};
 use crate::handlers::cache::{InvalidatePatternRequest, InvalidateResponse};
@@ -159,6 +159,7 @@ use utoipa::OpenApi;
 
             // Output Retrieval schemas
             GetActivityOutputResponse,
+            IterationOutput,
             GetWorkflowOutputResponse,
             ActivityOutputSummary,
             FileInfo,

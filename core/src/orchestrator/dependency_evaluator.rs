@@ -1243,6 +1243,7 @@ mod tests {
                 last_error: None,
                 accumulated_cost_usd: Decimal::ZERO,
                 iteration: 0,
+                iteration_output_rounds: None,
                 iteration_outputs: None,
                 signal_data: None,
                 completion_seq: 0,
