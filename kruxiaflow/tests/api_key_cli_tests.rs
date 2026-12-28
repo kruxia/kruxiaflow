@@ -84,7 +84,6 @@ impl Server {
             .env("KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM", PUBLIC_KEY)
             .env("KRUXIAFLOW_CLIENT_SECRET", "api-key-cli-test")
             .env("KRUXIAFLOW_MCP_ENABLED", "false")
-            .env_remove("KRUXIAFLOW_INSECURE_DEV")
             .env_remove("KRUXIAFLOW_CACHE_PROVIDER") // default: noop
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

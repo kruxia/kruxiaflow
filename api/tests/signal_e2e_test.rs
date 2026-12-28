@@ -149,8 +149,8 @@ impl Stack {
                 max_concurrent_activities: 10,
                 activity_timeout: Duration::from_secs(30),
                 heartbeat_interval: Duration::from_secs(30),
-                client_id: Some("test_worker".to_string()),
-                client_secret: Some("test_worker_secret".to_string()),
+                client_id: "test_worker".to_string(),
+                client_secret: "test_worker_secret".to_string(),
                 shutdown_timeout: Duration::from_secs(30),
                 ..WorkerConfig::default()
             },

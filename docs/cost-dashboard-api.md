@@ -16,9 +16,8 @@ All costs are tracked in USD with Decimal precision to prevent floating-point er
 A **built-in cost analytics dashboard** backed by these endpoints is served by
 the API server at `/dashboard` — spend over time, spend by provider/model, top
 workflows/definitions, cache hit rate, and budget enforcement events. The page
-itself is public; its data calls use the same bearer auth as the API
-(credential-free against a `--insecure-dev` server). The `kruxiaflow cost`
-CLI subcommands wrap the same endpoints for the terminal.
+itself is public; its data calls use the same bearer auth as the API. The
+`kruxiaflow cost` CLI subcommands wrap the same endpoints for the terminal.
 
 The dashboard signs in with a username and password (create users with
 `kruxiaflow seed-user`; see the [API reference](api-reference.md#user-accounts)).

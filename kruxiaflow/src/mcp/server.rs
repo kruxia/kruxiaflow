@@ -48,7 +48,7 @@ pub struct McpServer {
     /// Announces workflows and signals submitted through MCP
     announcer: kruxiaflow_core::Announcer,
     cache_service: Arc<dyn kruxiaflow_core::CacheService>,
-    auth_service: Option<Arc<dyn kruxiaflow_oauth::AuthenticationService>>,
+    auth_service: Arc<dyn kruxiaflow_oauth::AuthenticationService>,
 }
 
 impl McpServer {
@@ -58,7 +58,7 @@ impl McpServer {
         pool: PgPool,
         announcer: kruxiaflow_core::Announcer,
         cache_service: Arc<dyn kruxiaflow_core::CacheService>,
-        auth_service: Option<Arc<dyn kruxiaflow_oauth::AuthenticationService>>,
+        auth_service: Arc<dyn kruxiaflow_oauth::AuthenticationService>,
     ) -> Self {
         Self {
             config,
@@ -114,16 +114,18 @@ impl McpServer {
         )
         .to_mcp_server_handler();
 
-        let auth: Option<Arc<dyn AuthProvider>> = self
-            .auth_service
-            .map(|svc| -> Arc<dyn AuthProvider> { Arc::new(McpAuthAdapter { auth_service: svc }) });
+        // Every MCP request carries a credential: the server has no way to
+        // start without an authentication service
+        let auth: Arc<dyn AuthProvider> = Arc::new(McpAuthAdapter {
+            auth_service: self.auth_service,
+        });
 
         // TODO: Add rate limiting and request timeouts when rust-mcp-sdk
         // supports middleware configuration in HyperServerOptions.
         let options = HyperServerOptions {
             host: bind,
             port,
-            auth,
+            auth: Some(auth),
             ..Default::default()
         };
 
@@ -148,7 +150,7 @@ pub fn create_mcp_server(
     pool: PgPool,
     announcer: kruxiaflow_core::Announcer,
     cache_service: Arc<dyn kruxiaflow_core::CacheService>,
-    auth_service: Option<Arc<dyn kruxiaflow_oauth::AuthenticationService>>,
+    auth_service: Arc<dyn kruxiaflow_oauth::AuthenticationService>,
 ) -> McpServer {
     McpServer::new(config, pool, announcer, cache_service, auth_service)
 }
@@ -164,7 +166,7 @@ pub fn spawn_mcp_server(
     pool: PgPool,
     announcer: kruxiaflow_core::Announcer,
     cache_service: Arc<dyn kruxiaflow_core::CacheService>,
-    auth_service: Option<Arc<dyn kruxiaflow_oauth::AuthenticationService>>,
+    auth_service: Arc<dyn kruxiaflow_oauth::AuthenticationService>,
 ) -> JoinHandle<Result<()>> {
     let server = create_mcp_server(config, pool, announcer, cache_service, auth_service);
     tokio::spawn(async move { server.start().await })

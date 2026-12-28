@@ -274,8 +274,7 @@ EXAMPLES:\n  \
 Answers: what did we spend, on which providers/models/definitions, which\n\
 workflows were most expensive, and did anything hit its budget?\n\n\
 Authenticates with OAuth2 client credentials when set, otherwise with the\n\
-login saved by `kruxiaflow login`; no credentials are needed against a\n\
-server running with --insecure-dev.\n\n\
+login saved by `kruxiaflow login`.\n\n\
 EXAMPLES:\n  \
   kruxiaflow cost workflow <workflow_id>\n  \
   kruxiaflow cost workflow <workflow_id> --detailed\n  \
@@ -285,7 +284,7 @@ EXAMPLES:\n  \
 REQUIRES:\n  \
   - KRUXIAFLOW_API_URL: API server URL (default http://127.0.0.1:8080)\n  \
   - KRUXIAFLOW_CLIENT_ID / KRUXIAFLOW_CLIENT_SECRET: OAuth2 credentials\n    \
-(omit both to use `kruxiaflow login`, or against --insecure-dev servers)"
+(omit both to use the login saved by `kruxiaflow login`)"
     )]
     Cost(commands::cost::CostCommand),
 

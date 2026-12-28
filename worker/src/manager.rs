@@ -40,12 +40,11 @@ impl WorkerManager {
             "Starting worker manager with semaphore-based concurrency"
         );
 
-        let client = match (&self.config.client_id, &self.config.client_secret) {
-            (Some(id), Some(secret)) => {
-                WorkerApiClient::with_credentials(&self.config.api_url, id, secret)
-            }
-            _ => WorkerApiClient::new(&self.config.api_url),
-        };
+        let client = WorkerApiClient::with_credentials(
+            &self.config.api_url,
+            &self.config.client_id,
+            &self.config.client_secret,
+        );
 
         let executor = Arc::new(StdActivityExecutor::new(
             Arc::clone(&self.registry),

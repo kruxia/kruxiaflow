@@ -59,7 +59,6 @@
     font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
     border: 1px solid var(--border); color: var(--ink-secondary);
   }
-  .badge.dev { color: var(--status-serious); border-color: currentColor; }
 
   /* Date-range presets: one row above the charts */
   .filters { display: flex; align-items: center; gap: 6px; margin-bottom: 16px; flex-wrap: wrap; }
@@ -156,7 +155,6 @@
     <h1>Kruxia Flow — Cost Analytics</h1>
     <span class="sub">budgeted workflows, observed</span>
     <span class="spacer"></span>
-    <span id="dev-badge" class="badge dev hidden">insecure dev mode</span>
     <span id="version-badge" class="badge hidden"></span>
     <button id="signout" class="header-btn hidden">Sign out</button>
   </header>
@@ -164,8 +162,7 @@
   <!-- Sign-in: shown only when the API answers 401 -->
   <div id="auth" class="card hidden">
     <h2>Sign in</h2>
-    <p>This dashboard reads the cost API, which requires signing in.
-       Servers started with <code>--insecure-dev</code> need no sign-in.</p>
+    <p>This dashboard reads the cost API, which requires signing in.</p>
     <label for="auth-id" id="auth-id-label">Username</label>
     <input id="auth-id" autocomplete="username">
     <label for="auth-secret" id="auth-secret-label">Password</label>
@@ -355,7 +352,6 @@ async function loadInfo() {
   try {
     const info = await api("/api/v1/info");
     if (info.version) { $("version-badge").textContent = "v" + info.version; $("version-badge").classList.remove("hidden"); }
-    if (info.insecure_dev) $("dev-badge").classList.remove("hidden");
   } catch (_) { /* informational only */ }
 }
 
