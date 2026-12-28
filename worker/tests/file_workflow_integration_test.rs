@@ -249,8 +249,8 @@ async fn test_end_to_end_file_workflow(pool: PgPool) -> Result<()> {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(10),
-        client_id: Some(client_id.clone()),
-        client_secret: Some(client_secret.clone()),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };

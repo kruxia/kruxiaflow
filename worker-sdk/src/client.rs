@@ -20,16 +20,15 @@ struct Credentials {
 /// Client for the worker HTTP API: poll, heartbeat, complete, fail.
 ///
 /// Authenticates via the OAuth2 client-credentials flow with automatic token
-/// refresh on 401. When constructed without credentials the client sends
-/// unauthenticated requests, which works against a server running in dev mode
-/// (`kruxiaflow serve --insecure-dev`).
+/// refresh on 401. Every request carries a token, so a client is made with a
+/// client id and secret.
 #[derive(Clone)]
 pub struct WorkerApiClient {
     http: HttpClient,
     /// For the long-lived wake stream: no total request timeout
     stream_http: HttpClient,
     api_url: String,
-    credentials: Option<Credentials>,
+    credentials: Credentials,
     token: Arc<RwLock<Option<String>>>,
 }
 
@@ -124,8 +123,12 @@ pub struct ReportAck {
 }
 
 impl WorkerApiClient {
-    /// Create an unauthenticated client (for servers running in dev mode).
-    pub fn new(api_url: impl Into<String>) -> Self {
+    /// Create a client that authenticates with OAuth client credentials.
+    pub fn with_credentials(
+        api_url: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Self {
         let api_url: String = api_url.into();
         Self {
             http: HttpClient::builder()
@@ -137,23 +140,12 @@ impl WorkerApiClient {
                 .build()
                 .expect("HTTP client construction cannot fail with static config"),
             api_url: api_url.trim_end_matches('/').to_string(),
-            credentials: None,
+            credentials: Credentials {
+                client_id: client_id.into(),
+                client_secret: client_secret.into(),
+            },
             token: Arc::new(RwLock::new(None)),
         }
-    }
-
-    /// Create a client that authenticates with OAuth client credentials.
-    pub fn with_credentials(
-        api_url: impl Into<String>,
-        client_id: impl Into<String>,
-        client_secret: impl Into<String>,
-    ) -> Self {
-        let mut client = Self::new(api_url);
-        client.credentials = Some(Credentials {
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
-        });
-        client
     }
 
     /// The API base URL this client talks to.
@@ -161,20 +153,16 @@ impl WorkerApiClient {
         &self.api_url
     }
 
-    /// Get the current bearer token, obtaining one if credentials are
-    /// configured. Returns `Ok(None)` when running without credentials.
-    pub async fn get_token(&self) -> Result<Option<String>, ClientError> {
-        let Some(credentials) = &self.credentials else {
-            return Ok(None);
-        };
-
+    /// Get the current bearer token, obtaining one with the client
+    /// credentials if none is held.
+    pub async fn get_token(&self) -> Result<String, ClientError> {
         if let Some(token) = self.token.read().await.as_ref() {
-            return Ok(Some(token.clone()));
+            return Ok(token.clone());
         }
 
-        let new_token = self.obtain_token(credentials).await?;
+        let new_token = self.obtain_token(&self.credentials).await?;
         *self.token.write().await = Some(new_token.clone());
-        Ok(Some(new_token))
+        Ok(new_token)
     }
 
     async fn obtain_token(&self, credentials: &Credentials) -> Result<String, ClientError> {
@@ -220,22 +208,19 @@ impl WorkerApiClient {
         body: &B,
     ) -> Result<reqwest::Response, ClientError> {
         for attempt in 0..2 {
-            let mut request = self.http.post(url).json(body);
-            if let Some(token) = self.get_token().await? {
-                request = request.bearer_auth(token);
-            }
+            let token = self.get_token().await?;
+            let response = self
+                .http
+                .post(url)
+                .json(body)
+                .bearer_auth(token)
+                .send()
+                .await?;
 
-            let response = request.send().await?;
-
-            if response.status() == StatusCode::UNAUTHORIZED {
-                if self.credentials.is_none() {
-                    return Err(ClientError::AuthRequired);
-                }
-                if attempt == 0 {
-                    tracing::warn!(url, "Token rejected (401), refreshing");
-                    *self.token.write().await = None;
-                    continue;
-                }
+            if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+                tracing::warn!(url, "Token rejected (401), refreshing");
+                *self.token.write().await = None;
+                continue;
             }
 
             return Ok(response);
@@ -321,27 +306,21 @@ impl WorkerApiClient {
         let url = format!("{}/api/v1/workers/wake", self.api_url);
 
         for attempt in 0..2 {
-            let mut request = self
+            let token = self.get_token().await?;
+            let response = self
                 .stream_http
                 .get(&url)
                 .query(&[("worker", worker)])
-                .header(reqwest::header::ACCEPT, "text/event-stream");
-            if let Some(token) = self.get_token().await? {
-                request = request.bearer_auth(token);
-            }
-
-            let response = request.send().await?;
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .bearer_auth(token)
+                .send()
+                .await?;
             let status = response.status();
 
-            if status == StatusCode::UNAUTHORIZED {
-                if self.credentials.is_none() {
-                    return Err(ClientError::AuthRequired);
-                }
-                if attempt == 0 {
-                    tracing::warn!(url, "Token rejected (401), refreshing");
-                    *self.token.write().await = None;
-                    continue;
-                }
+            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+                tracing::warn!(url, "Token rejected (401), refreshing");
+                *self.token.write().await = None;
+                continue;
             }
 
             return match status {

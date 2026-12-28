@@ -145,8 +145,8 @@ async fn test_worker_is_woken_for_new_work_and_returns_on_time_for_delayed_work(
         // Neither timer can explain work being picked up within seconds
         poll_interval: LONG_TIMER,
         wake_poll_interval: LONG_TIMER,
-        client_id: Some("wake_e2e_client".to_string()),
-        client_secret: Some("wake_e2e_secret".to_string()),
+        client_id: "wake_e2e_client".to_string(),
+        client_secret: "wake_e2e_secret".to_string(),
         ..WorkerConfig::default()
     };
     let mut registry = ActivityRegistry::new(Arc::new(kruxiaflow_core::cache::NoOpCache::new()));

@@ -59,19 +59,18 @@ Gateways cap keys; engines should cap workflows. Kruxia Flow is the only durable
 
 ## Getting Started
 
-Five minutes, no clone, no auth setup. You need Docker and (optionally) an LLM
-API key — or [Ollama](https://ollama.com/) for a fully local run.
+Five minutes, no clone. You need Docker and (optionally) an LLM API key — or
+[Ollama](https://ollama.com/) for a fully local run.
 
 ### 1. Start Kruxia Flow
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kruxia/kruxiaflow/main/docker-compose.yml -o docker-compose.yml
-KRUXIAFLOW_INSECURE_DEV=true ANTHROPIC_API_KEY=your-key-here docker compose up -d
+ANTHROPIC_API_KEY=your-key-here docker compose up -d
 ```
 
-That's it — Kruxia Flow is running locally in insecure dev mode (no tokens needed; local
-evaluation only). `OPENAI_API_KEY`, `GOOGLE_API_KEY`, and `OLLAMA_BASE_URL` work the
-same way.
+That's it — Kruxia Flow is running locally. `OPENAI_API_KEY`, `GOOGLE_API_KEY`, and
+`OLLAMA_BASE_URL` work the same way.
 
 Each directory you run the quickstart from is its own isolated stack — separate
 containers and data volumes. Coming back later? Pull the latest release first:
@@ -82,6 +81,17 @@ containers and data volumes. Coming back later? Pull the latest release first:
 curl -s http://localhost:8080/health
 ```
 
+Every request needs a credential. Create an API key and keep it in the shell:
+
+```bash
+export KRUXIAFLOW_TOKEN=$(docker compose exec -T kruxiaflow /kruxiaflow api-key create --name quickstart)
+```
+
+The key is shown this once. The API port is published on `127.0.0.1` only, and
+the install's secrets are generated on the first `up`: nothing in the compose
+file works on anyone else's install. [Credentials](docs/quickstart.md#credentials)
+has the other ways to sign in.
+
 ### 2. Run a Budgeted Workflow
 
 Deploy a workflow with a **hard budget** — the engine estimates each LLM call
@@ -89,6 +99,7 @@ against published pricing and refuses to exceed the limit:
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/workflow_definitions \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: text/yaml" --data-binary @- <<'YAML'
 name: quickstart_research
 activities:
@@ -113,6 +124,7 @@ Submit it:
 
 ```bash
 WORKFLOW_ID=$(curl -s -X POST http://localhost:8080/api/v1/workflows \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"definition_name": "quickstart_research",
        "input": {"topic": "why do LLM agent costs spiral?"}}' \
@@ -123,14 +135,17 @@ WORKFLOW_ID=$(curl -s -X POST http://localhost:8080/api/v1/workflows \
 
 ```bash
 # Status and the answer
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID | \
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | \
   jq -r '.status, .activities[].outputs[]?.value.content'
 
 # Cost summary — the payoff of that budget line
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cost | jq .
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cost \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | jq .
 
 # Token-level breakdown per activity (provider/model actually used, cached tokens)
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cost/history | jq .
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cost/history \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | jq .
 ```
 
 Using Ollama instead? Point `OLLAMA_BASE_URL` at your Ollama server (from Docker:
@@ -141,9 +156,11 @@ For the full tour — 15+ examples covering parallel execution, model fallback,
 caching, loops, scheduling, and RAG — clone the repo and run `./docker up --examples`
 (see [Development](#development)). API docs at http://localhost:8080/api/v1/docs.
 
-> **Before deploying anywhere real**: leave `KRUXIAFLOW_INSECURE_DEV` unset and
-> configure real secrets (see the comments in the compose file). Without the
-> flag, Kruxia Flow requires OAuth2 on every request — that's the default.
+> **Before deploying anywhere real**: the quickstart already runs as a
+> deployment does. Kruxia Flow requires a credential on every request, and no
+> setting turns that off. The compose file generates a client secret for each
+> install; [Credentials](docs/quickstart.md#credentials) says how to read it or
+> set your own.
 
 ## Key Features
 
@@ -415,7 +432,7 @@ cargo build --release
 - 15+ example workflows
 - [Python SDK](https://github.com/kruxia/kruxiaflow-python) — `pip install kruxiaflow`
 - [Rust worker SDK](https://crates.io/crates/kruxiaflow-worker) — `cargo add kruxiaflow-worker`
-- Frictionless local dev mode (`kruxiaflow serve --insecure-dev`, no token setup)
+- Secure by default: every request needs a credential, with per-install generated secrets and API keys (`kruxiaflow api-key`)
 - CLI cost reports (`kruxiaflow cost workflow|analytics|top|export`) and a built-in cost analytics dashboard at `/dashboard`
 
 ### Next

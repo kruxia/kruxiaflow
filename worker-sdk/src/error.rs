@@ -93,10 +93,9 @@ pub enum ConfigError {
     MissingApiUrl,
 
     #[error(
-        "Partial OAuth credentials: set both KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET, \
-         or neither (server in dev mode)"
+        "Missing OAuth credentials: set both KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET"
     )]
-    PartialCredentials,
+    MissingCredentials,
 
     #[error(
         "No worker name: set KRUXIAFLOW_WORKER, call worker(...) on the builder, \
@@ -119,15 +118,6 @@ pub enum ConfigError {
 pub enum ClientError {
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
-
-    /// The server rejected the request as unauthenticated and no credentials
-    /// are configured. Set `KRUXIAFLOW_CLIENT_ID` / `KRUXIAFLOW_CLIENT_SECRET`,
-    /// or run the server in dev mode (`--insecure-dev`).
-    #[error(
-        "Server requires authentication but no credentials are configured \
-         (set KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET)"
-    )]
-    AuthRequired,
 
     #[error("Token request failed: {status} - {body}")]
     Auth { status: u16, body: String },

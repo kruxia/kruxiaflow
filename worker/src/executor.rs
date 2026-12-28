@@ -111,7 +111,7 @@ impl ActivityExecutor for StdActivityExecutor {
         // Execute activity — streaming path or normal path
         let result = if let Some(streaming_activity) = streaming_impl {
             // Streaming path: create HttpStreamSender, check for subscribers
-            let auth_token = self.client.get_token().await.ok().flatten();
+            let auth_token = self.client.get_token().await.ok();
             let sender = HttpStreamSender::new(
                 self.client.api_url().to_string(),
                 activity.activity_id,

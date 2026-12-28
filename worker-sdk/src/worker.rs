@@ -220,12 +220,12 @@ impl WorkerBuilder {
             None => Arc::new(registry),
         };
 
-        let client = match (&config.client_id, &config.client_secret) {
-            (Some(id), Some(secret)) => {
-                WorkerApiClient::with_credentials(&config.api_url, id, secret)
-            }
-            _ => WorkerApiClient::new(&config.api_url),
-        };
+        config.validate()?;
+        let client = WorkerApiClient::with_credentials(
+            &config.api_url,
+            &config.client_id,
+            &config.client_secret,
+        );
 
         let poller = WorkerPoller::new(config, client, executor);
         let shutdown = poller.shutdown_token();
@@ -241,6 +241,8 @@ mod tests {
     fn base_config() -> WorkerConfig {
         WorkerConfig {
             api_url: "http://localhost:8080".to_string(),
+            client_id: "id".to_string(),
+            client_secret: "secret".to_string(),
             ..WorkerConfig::default()
         }
     }

@@ -65,17 +65,12 @@ pub async fn create_user(
     Extension(claims): Extension<ValidatedClaims>,
     Json(request): Json<CreateUserRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    // Only OAuth clients (service accounts) may create users. The synthetic
-    // insecure-dev principal is allowed so local development stays tokenless.
-    let is_dev_principal = state.insecure_dev && claims.subject() == "insecure-dev";
-    if !is_dev_principal
-        && !state
-            .auth_service
-            .is_active_client(claims.subject())
-            .await
-            .map_err(|e| {
-                AppError::InternalError(anyhow::anyhow!("Failed to check caller: {}", e))
-            })?
+    // Only OAuth clients (service accounts) may create users.
+    if !state
+        .auth_service
+        .is_active_client(claims.subject())
+        .await
+        .map_err(|e| AppError::InternalError(anyhow::anyhow!("Failed to check caller: {}", e)))?
     {
         return Err(AppError::Forbidden(
             "Creating users requires an OAuth client token (client_credentials grant)".to_string(),

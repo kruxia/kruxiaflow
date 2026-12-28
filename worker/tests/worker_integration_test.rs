@@ -137,8 +137,8 @@ async fn test_worker_poll_and_execute_echo(pool: PgPool) {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some("test_worker_client".to_string()),
-        client_secret: Some("test_worker_secret".to_string()),
+        client_id: "test_worker_client".to_string(),
+        client_secret: "test_worker_secret".to_string(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };
@@ -207,8 +207,8 @@ async fn test_worker_concurrency(pool: PgPool) {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some("test_worker_client".to_string()),
-        client_secret: Some("test_worker_secret".to_string()),
+        client_id: "test_worker_client".to_string(),
+        client_secret: "test_worker_secret".to_string(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };
@@ -262,8 +262,8 @@ async fn test_worker_authentication_failure(pool: PgPool) {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some("test_worker_client".to_string()),
-        client_secret: Some("wrong_secret".to_string()),
+        client_id: "test_worker_client".to_string(),
+        client_secret: "wrong_secret".to_string(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };

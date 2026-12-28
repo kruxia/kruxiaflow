@@ -178,7 +178,9 @@ Example: kruxiaflow serve --migrate"
         env = "KRUXIAFLOW_SEED_CLIENT",
         help = "Seed OAuth client credentials before starting server",
         long_help = "Seed OAuth client credentials before starting the server.\n\
-Skips seeding if the client already exists (idempotent).\n\
+Creates the client if there is none. A client that exists with another\n\
+secret gets the configured one: the server's own worker signs in with it,\n\
+and the previous secret stops working.\n\
 Requires KRUXIAFLOW_CLIENT_ID and KRUXIAFLOW_CLIENT_SECRET.\n\n\
 Example: kruxiaflow serve --seed-client"
     )]
@@ -234,33 +236,6 @@ workers (e.g. Python SDK workers) handle activity execution.\n\n\
 Example: kruxiaflow serve --no-worker"
     )]
     pub no_worker: bool,
-
-    /// INSECURE: accept unauthenticated requests (local development only)
-    #[arg(
-        long,
-        env = "KRUXIAFLOW_INSECURE_DEV",
-        help = "INSECURE: accept unauthenticated requests as a synthetic dev principal (local development only)",
-        long_help = "INSECURE DEV MODE — local development and evaluation only.\n\
-Unauthenticated requests are accepted and execute as a synthetic dev\n\
-principal (subject: insecure-dev). Requests presenting a Bearer token are\n\
-still validated normally. Startup fails on non-loopback bind addresses\n\
-unless --insecure-dev-allow-nonloopback is also set.\n\n\
-Example: kruxiaflow serve --insecure-dev --bind 127.0.0.1"
-    )]
-    pub insecure_dev: bool,
-
-    /// Allow insecure dev mode on a non-loopback bind address
-    #[arg(
-        long,
-        env = "KRUXIAFLOW_INSECURE_DEV_ALLOW_NONLOOPBACK",
-        help = "Allow --insecure-dev with a non-loopback bind (containers; publish ports to 127.0.0.1 on the host)",
-        long_help = "Second explicit opt-in required to combine --insecure-dev with a\n\
-non-loopback bind address. Container images bind 0.0.0.0 by design; when\n\
-using this in a compose file, publish the port bound to 127.0.0.1 on the\n\
-host (e.g. \"127.0.0.1:8080:8080\") so the server is not reachable from\n\
-the network."
-    )]
-    pub insecure_dev_allow_nonloopback: bool,
 
     // ========================================================================
     // MCP Server Configuration (requires compile-time --features mcp-server)
@@ -332,19 +307,6 @@ impl ServeCommand {
             .resolve(DEFAULT_DB_MAX_CONNECTIONS, DEFAULT_DB_MIN_CONNECTIONS)?;
 
         self.worker_wake.validate()?;
-
-        if self.insecure_dev
-            && !self.insecure_dev_allow_nonloopback
-            && !crate::config::is_loopback_bind(&self.bind)
-        {
-            anyhow::bail!(
-                "--insecure-dev requires a loopback bind address (got '{}').\n\
-                 Either bind to 127.0.0.1, or — for containers — also set\n\
-                 --insecure-dev-allow-nonloopback and publish the port bound to\n\
-                 127.0.0.1 on the host (e.g. \"127.0.0.1:8080:8080\").",
-                self.bind
-            );
-        }
 
         Ok(())
     }
@@ -497,8 +459,8 @@ async fn spawn_workers(
         max_concurrent_activities,
         activity_timeout: Duration::from_secs(activity_timeout),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some(client_id),
-        client_secret: Some(client_secret),
+        client_id,
+        client_secret,
         wake: worker_wake.mode(),
         wake_poll_interval: worker_wake.poll_interval(),
         ..WorkerConfig::default()
@@ -614,7 +576,8 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
                 )
             })?;
 
-            // Check if client exists and seed if not (idempotent)
+            // Afterwards the configured client signs in with the configured
+            // secret, whatever the database had (idempotent)
             seed_client::seed_oauth_client(&init_pool, client_id, client_secret, false).await?;
         }
 
@@ -638,14 +601,6 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
 
     // Validate configuration
     cmd.validate()?;
-
-    if cmd.insecure_dev {
-        tracing::warn!("===============================================================");
-        tracing::warn!("INSECURE DEV MODE ENABLED — unauthenticated requests are");
-        tracing::warn!("accepted and execute as the synthetic 'insecure-dev' principal.");
-        tracing::warn!("Local development only. NEVER enable this in production.");
-        tracing::warn!("===============================================================");
-    }
 
     tracing::info!(
         port = cmd.port,
@@ -724,7 +679,6 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
         subscription_service.clone(),
         shutdown_token.clone(),
     )
-    .with_insecure_dev(cmd.insecure_dev)
     .with_activity_wake(activity_wake);
 
     // Spawn workflow event broadcast poller for WebSocket streaming (as `api`
@@ -801,41 +755,12 @@ pub async fn execute(mut cmd: ServeCommand, database_url: String) -> Result<()> 
         if mcp_config.enabled {
             mcp_config.log_config();
 
-            // Insecure dev mode covers all surfaces (REST, WebSocket, MCP): the
-            // MCP server accepts unauthenticated connections. Same loopback
-            // guard as the API bind.
-            if cmd.insecure_dev
-                && !cmd.insecure_dev_allow_nonloopback
-                && !mcp_config
-                    .http_bind
-                    .as_deref()
-                    .is_some_and(crate::config::is_loopback_bind)
-            {
-                anyhow::bail!(
-                    "--insecure-dev requires a loopback MCP bind address (got '{}').\n\
-                     Either set --mcp-http-bind 127.0.0.1, or — for containers — also set\n\
-                     --insecure-dev-allow-nonloopback and publish the port bound to\n\
-                     127.0.0.1 on the host (e.g. \"127.0.0.1:8081:8081\").",
-                    mcp_config.http_bind.as_deref().unwrap_or("")
-                );
-            }
-
-            let mcp_auth: Option<Arc<dyn kruxiaflow_oauth::AuthenticationService>> =
-                if cmd.insecure_dev {
-                    tracing::warn!(
-                        "MCP server authentication DISABLED (insecure dev mode) — \
-                         unauthenticated MCP clients are accepted"
-                    );
-                    None
-                } else {
-                    Some(auth_service.clone())
-                };
             Some(crate::mcp::spawn_mcp_server(
                 Arc::new(mcp_config),
                 pool.clone(),
                 announcer.clone(),
                 cache_service.clone(),
-                mcp_auth,
+                auth_service.clone(),
             ))
         } else {
             None
@@ -1035,8 +960,6 @@ mod tests {
             storage: StorageArgs::default(),
             activity_timeout: 300,
             no_worker: false,
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             #[cfg(feature = "mcp-server")]
             mcp_enabled: None,
             #[cfg(feature = "mcp-server")]
@@ -1245,8 +1168,6 @@ mod tests {
             storage: StorageArgs::default(),
             activity_timeout: 300,
             no_worker: false,
-            insecure_dev: false,
-            insecure_dev_allow_nonloopback: false,
             #[cfg(feature = "mcp-server")]
             mcp_enabled: Some(true),
             #[cfg(feature = "mcp-server")]

@@ -11,10 +11,13 @@
 //!
 //! # Quickstart
 //!
-//! Run a server locally (no auth needed in dev mode):
+//! Run a server locally, and give the worker the server's OAuth client id
+//! and secret (every request to the server needs a credential):
 //!
 //! ```text
-//! kruxiaflow serve --insecure-dev
+//! export KRUXIAFLOW_API_URL=http://localhost:8080
+//! export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+//! export KRUXIAFLOW_CLIENT_SECRET=...
 //! ```
 //!
 //! Then a minimal worker:
