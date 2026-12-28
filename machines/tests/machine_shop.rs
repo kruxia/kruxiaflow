@@ -582,8 +582,8 @@ async fn start_engine(
             max_concurrent_activities: 50,
             activity_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(30),
-            client_id: Some("shop_worker".to_string()),
-            client_secret: Some("shop_worker_secret".to_string()),
+            client_id: "shop_worker".to_string(),
+            client_secret: "shop_worker_secret".to_string(),
             shutdown_timeout: Duration::from_secs(5),
             ..WorkerConfig::default()
         },

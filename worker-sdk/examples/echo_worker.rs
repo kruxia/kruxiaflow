@@ -1,10 +1,12 @@
 //! Minimal worker: one typed activity handler.
 //!
-//! Run a server in dev mode, then this worker:
+//! Run a server, then this worker with the server's client id and secret:
 //!
 //! ```sh
-//! kruxiaflow serve --insecure-dev
-//! KRUXIAFLOW_API_URL=http://localhost:8080 cargo run --example echo_worker
+//! export KRUXIAFLOW_API_URL=http://localhost:8080
+//! export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+//! export KRUXIAFLOW_CLIENT_SECRET=...   # the server's client secret
+//! cargo run --example echo_worker
 //! ```
 //!
 //! Any workflow activity with `worker: demo` / `name: echo` executes here:

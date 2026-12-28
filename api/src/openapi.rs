@@ -238,7 +238,11 @@ impl utoipa::Modify for SecurityAddon {
 
             let mut http = Http::new(HttpAuthScheme::Bearer);
             http.bearer_format = Some("JWT".to_string());
-            http.description = Some("JWT Bearer token authentication".to_string());
+            http.description = Some(
+                "An access token (a JWT from POST /api/v1/oauth/token) or an API key \
+                 (`kruxiaflow api-key create`), sent as the Bearer value"
+                    .to_string(),
+            );
 
             components.add_security_scheme("bearer_auth", SecurityScheme::Http(http))
         }

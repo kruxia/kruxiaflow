@@ -17,11 +17,14 @@ shutdown. The same crate powers Kruxia Flow's own built-in `std` worker.
 
 ## Quickstart
 
-Start a server locally ([5-minute quickstart](https://github.com/kruxia/kruxiaflow#quickstart)),
-or in dev mode with no auth:
+Start a server locally ([5-minute quickstart](https://github.com/kruxia/kruxiaflow#getting-started)).
+A worker signs in with the server's OAuth client id and secret. With the
+quickstart's compose file, the secret is generated for the install:
 
 ```sh
-kruxiaflow serve --insecure-dev
+export KRUXIAFLOW_API_URL=http://localhost:8080
+export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+export KRUXIAFLOW_CLIENT_SECRET=$(docker compose run --rm keygen 'cat /keys/client_secret')
 ```
 
 Add the SDK to a binary crate:
@@ -124,8 +127,8 @@ Environment variables (matching the Python SDK), overridable via
 | Variable                                | Required | Default        |
 |-----------------------------------------|----------|----------------|
 | `KRUXIAFLOW_API_URL`                    | yes      | —              |
-| `KRUXIAFLOW_CLIENT_ID`                  | yes*     | —              |
-| `KRUXIAFLOW_CLIENT_SECRET`              | yes*     | —              |
+| `KRUXIAFLOW_CLIENT_ID`                  | yes      | —              |
+| `KRUXIAFLOW_CLIENT_SECRET`              | yes      | —              |
 | `KRUXIAFLOW_WORKER`                     | no       | inferred from registered activities |
 | `KRUXIAFLOW_WORKER_ID`                  | no       | auto-generated |
 | `KRUXIAFLOW_WORKER_POLL_MAX_ACTIVITIES` | no       | 10             |
@@ -136,8 +139,6 @@ Environment variables (matching the Python SDK), overridable via
 | `KRUXIAFLOW_WORKER_SHUTDOWN_TIMEOUT`    | no       | 30 (seconds)   |
 | `KRUXIAFLOW_WORKER_WAKE`                | no       | sse            |
 | `KRUXIAFLOW_WORKER_WAKE_POLL_INTERVAL`  | no       | 5 (seconds)    |
-
-\* not required against a dev-mode server (`kruxiaflow serve --insecure-dev`).
 
 ## Wake stream
 
@@ -172,10 +173,11 @@ lost or double-completed.
 - [`llm_usage_worker`](examples/llm_usage_worker.rs) — reporting per-call LLM usage and extra costs
 - [`graceful_drain`](examples/graceful_drain.rs) — SIGTERM drain behavior with a slow activity
 
-Run one against a local dev-mode server:
+Run one against a local server, with the three variables from the quickstart
+above set:
 
 ```sh
-KRUXIAFLOW_API_URL=http://localhost:8080 cargo run --example echo_worker
+cargo run --example echo_worker
 ```
 
 ## License

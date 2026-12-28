@@ -8,11 +8,18 @@ Complete reference for all Kruxia Flow API endpoints.
 
 ## Authentication
 
-All protected endpoints require a JWT Bearer token in the Authorization header:
+All protected endpoints require a credential as the Bearer value of the Authorization header:
 
 ```
-Authorization: Bearer <access_token>
+Authorization: Bearer <access_token or API key>
 ```
+
+| Credential   | Lasts                          | For                                                          |
+|--------------|--------------------------------|--------------------------------------------------------------|
+| Access token | 24 hours; the holder renews it | Workers, the dashboard, the CLI, anything that can sign in   |
+| API key      | Until it is revoked or expires | A client that sends one fixed header and cannot renew a token |
+
+A caller that can sign in should use an access token ([Obtain Access Token](#obtain-access-token)). An [API key](#api-keys) is for the rest: an MCP client's configuration, a script, a CI job.
 
 ### Obtain Access Token
 
@@ -87,7 +94,40 @@ Content-Type: application/json
 }
 ```
 
-Returns 201 with the user. The call is idempotent: an existing username is returned unchanged, and its password is not updated. Tokens from the password or refresh-token grants get **403 Forbidden**: users cannot create users.
+Returns 201 with the user. The call is idempotent: an existing username is returned unchanged, and its password is not updated. Tokens from the password or refresh-token grants, and API keys, get **403 Forbidden**: only clients create users.
+
+### API Keys
+
+An API key is sent as the Bearer value, exactly where an access token goes, and is accepted by the REST API, the WebSocket endpoints and the MCP server:
+
+```
+Authorization: Bearer kfk_3f9c...
+```
+
+Keys are created, listed and revoked with the operator command, which writes to the database directly (it needs `DATABASE_URL`, not a token):
+
+```bash
+kruxiaflow api-key create --name claude-code            # prints the key, once
+kruxiaflow api-key create --name ci --expires-in-days 90
+kruxiaflow api-key list
+kruxiaflow api-key revoke --name claude-code
+```
+
+With the Docker Compose stack, run it in the server's container:
+
+```bash
+docker compose exec kruxiaflow /kruxiaflow api-key create --name claude-code
+```
+
+- **The key is shown once.** `create` prints it alone on stdout, so `KEY=$(kruxiaflow api-key create --name mcp)` works. Only its SHA-256 is stored; a lost key is replaced, not recovered.
+- **A name says what the key is for.** Letters, digits, `-`, `_` and `.`, at most 64 characters. One key can be in use under a name at a time.
+- **Revoking takes effect at the next request**, on every server that shares the database. The key is looked up on each request, which costs one indexed query that an access token does not.
+- **Revoking frees the name.** To replace a key, revoke it and create one of the same name.
+- **A key with `--expires-in-days` stops being accepted then.** Without it, a key works until it is revoked.
+- **A request made with a key has the subject `api-key:<name>`.** That is what logs show, and what a schedule's `created_by` or a cancellation records.
+- **A key cannot create users.** Everything else an access token can do, a key can.
+
+`api-key list` shows each key's name, status (`active`, `expired` or `revoked`), creation date and expiry. It never shows a key.
 
 ---
 

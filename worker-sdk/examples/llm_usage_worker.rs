@@ -8,8 +8,10 @@
 //! bypass.
 //!
 //! ```sh
-//! kruxiaflow serve --insecure-dev
-//! KRUXIAFLOW_API_URL=http://localhost:8080 cargo run --example llm_usage_worker
+//! export KRUXIAFLOW_API_URL=http://localhost:8080
+//! export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+//! export KRUXIAFLOW_CLIENT_SECRET=...   # the server's client secret
+//! cargo run --example llm_usage_worker
 //! ```
 
 use kruxiaflow_worker::{ActivityContext, ActivityError, ActivityResult, UsageEntry, Worker};

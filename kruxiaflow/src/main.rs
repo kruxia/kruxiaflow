@@ -192,8 +192,10 @@ EXAMPLES:\n  \
         name = "seed-client",
         about = "Seed OAuth client credentials in database",
         long_about = "Seed OAuth client credentials for authentication\n\n\
-By default, skips seeding if the client already exists (idempotent).\n\
-Use --force to delete and re-create an existing client.\n\n\
+Afterwards the client signs in with the secret given (idempotent): a client\n\
+that does not exist is created, and one that exists with another secret has\n\
+its secret replaced, so the previous secret stops working.\n\
+Use --force to delete and re-create an existing client, with a new id.\n\n\
 EXAMPLES:\n  \
   kruxiaflow seed-client                              # Seed with env vars\n  \
   kruxiaflow seed-client --client-id my-app           # Override client ID\n  \
@@ -216,6 +218,25 @@ EXAMPLES:\n  \
   printf '%s\\n' \"$PW\" | kruxiaflow seed-user --username sean --email sean@example.com --password-stdin"
     )]
     SeedUser(commands::seed_user::SeedUserCommand),
+
+    /// Create, list and revoke API keys
+    #[command(
+        name = "api-key",
+        about = "Create, list and revoke API keys",
+        long_about = "Create, list and revoke API keys\n\n\
+An API key is a credential for a client that sends one fixed Authorization\n\
+header and cannot renew a token: an MCP client's configuration, a script.\n\
+It is sent as the Bearer value, is accepted wherever an access token is\n\
+(REST API, WebSocket, MCP), and works until it is revoked or expires.\n\n\
+Writes to the database directly, so it needs DATABASE_URL rather than an\n\
+API token. A key cannot create users: that stays with OAuth clients.\n\n\
+EXAMPLES:\n  \
+  kruxiaflow api-key create --name claude-code           # prints the key, once\n  \
+  kruxiaflow api-key create --name ci --expires-in-days 90\n  \
+  kruxiaflow api-key list\n  \
+  kruxiaflow api-key revoke --name claude-code"
+    )]
+    ApiKey(commands::api_key::ApiKeyCommand),
 
     /// Check service health
     #[command(
@@ -253,8 +274,7 @@ EXAMPLES:\n  \
 Answers: what did we spend, on which providers/models/definitions, which\n\
 workflows were most expensive, and did anything hit its budget?\n\n\
 Authenticates with OAuth2 client credentials when set, otherwise with the\n\
-login saved by `kruxiaflow login`; no credentials are needed against a\n\
-server running with --insecure-dev.\n\n\
+login saved by `kruxiaflow login`.\n\n\
 EXAMPLES:\n  \
   kruxiaflow cost workflow <workflow_id>\n  \
   kruxiaflow cost workflow <workflow_id> --detailed\n  \
@@ -264,7 +284,7 @@ EXAMPLES:\n  \
 REQUIRES:\n  \
   - KRUXIAFLOW_API_URL: API server URL (default http://127.0.0.1:8080)\n  \
   - KRUXIAFLOW_CLIENT_ID / KRUXIAFLOW_CLIENT_SECRET: OAuth2 credentials\n    \
-(omit both to use `kruxiaflow login`, or against --insecure-dev servers)"
+(omit both to use the login saved by `kruxiaflow login`)"
     )]
     Cost(commands::cost::CostCommand),
 
@@ -339,11 +359,15 @@ REQUIRES:\n  \
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Initialize logging (skip for client commands whose stdout is the
-    // deliverable — version info, cost tables/JSON/CSV)
+    // Initialize logging (skip for commands whose stdout is the
+    // deliverable — version info, cost tables/JSON/CSV, a new API key)
     if !matches!(
         cli.command,
-        Commands::Version(_) | Commands::Cost(_) | Commands::Login(_) | Commands::Logout(_)
+        Commands::Version(_)
+            | Commands::Cost(_)
+            | Commands::Login(_)
+            | Commands::Logout(_)
+            | Commands::ApiKey(_)
     ) {
         logging::init(&cli.log_level, &cli.log_format)?;
     }
@@ -386,6 +410,7 @@ async fn main() -> Result<()> {
         Commands::Health(cmd) => commands::health::execute(cmd).await,
         Commands::Status(cmd) => commands::status::execute(cmd).await,
         Commands::SeedUser(cmd) => commands::seed_user::execute(cmd, database_url.unwrap()).await,
+        Commands::ApiKey(cmd) => commands::api_key::execute(cmd, database_url.unwrap()).await,
         Commands::Cost(cmd) => commands::cost::execute(cmd).await,
         Commands::Login(cmd) => commands::login::execute_login(cmd).await,
         Commands::Logout(cmd) => commands::login::execute_logout(cmd),

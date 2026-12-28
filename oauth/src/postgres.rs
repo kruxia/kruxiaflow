@@ -1,6 +1,7 @@
 // oauth/src/postgres.rs
 //! PostgreSQL-backed authentication service with RSA256 JWT signing
 
+use crate::api_keys::{ApiKey, authenticate_api_key, is_api_key};
 use crate::{
     AuthConfig, AuthError, AuthResponse, AuthResult, AuthenticationService, Claims, JwtKey,
     RegisterUserRequest, RegisterUserResponse,
@@ -153,6 +154,28 @@ impl PostgresAuthService {
                 jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::ExpiredToken,
                 _ => AuthError::InvalidToken(e.to_string()),
             })
+    }
+
+    /// The claims of a request made with an API key
+    ///
+    /// The subject is `api-key:<name>`, which is not an OAuth client's or a
+    /// user's id: a key cannot do what is reserved to clients, such as
+    /// creating users. `exp` is the key's expiry or, for a key without one,
+    /// a token's lifetime from now. Nothing holds these claims past the
+    /// request: the key is looked up again on the next one.
+    fn api_key_claims(&self, key: &ApiKey) -> Claims {
+        let now = Utc::now();
+        let exp = key
+            .expires_at
+            .unwrap_or_else(|| now + Duration::seconds(self.config.token_ttl as i64));
+        Claims {
+            sub: key.subject(),
+            jti: key.id.to_string(),
+            iss: self.config.jwt_issuer.clone(),
+            aud: self.config.jwt_audience.clone(),
+            exp: exp.timestamp(),
+            iat: key.created_at.timestamp(),
+        }
     }
 }
 
@@ -393,6 +416,10 @@ impl AuthenticationService for PostgresAuthService {
     }
 
     async fn validate_token(&self, token: &str) -> AuthResult<Claims> {
+        if is_api_key(token) {
+            let key = authenticate_api_key(&self.pool, token).await?;
+            return Ok(self.api_key_claims(&key));
+        }
         self.verify_jwt(token)
     }
 

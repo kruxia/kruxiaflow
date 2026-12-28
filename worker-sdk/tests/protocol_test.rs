@@ -49,6 +49,8 @@ fn test_config(server: &MockServer) -> WorkerConfig {
         api_url: server.uri(),
         worker: "demo".to_string(),
         worker_id: "test_worker".to_string(),
+        client_id: "id".to_string(),
+        client_secret: "secret".to_string(),
         poll_interval: Duration::from_millis(10),
         shutdown_timeout: Duration::from_secs(5),
         ..WorkerConfig::default()
@@ -126,39 +128,43 @@ async fn client_refreshes_token_on_401_and_retries_once() {
 }
 
 #[tokio::test]
-async fn client_without_credentials_sends_no_auth_header() {
+async fn client_gives_up_after_a_second_401() {
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/workers/poll"))
-        .respond_with(empty_poll_response())
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let client = WorkerApiClient::new(server.uri());
-    client.poll_activities("demo", "w1", 5).await.unwrap();
-
-    let requests = server.received_requests().await.unwrap();
-    assert!(
-        requests
-            .iter()
-            .all(|r| !r.headers.contains_key("authorization")),
-        "unauthenticated client must not send an Authorization header"
-    );
-}
-
-#[tokio::test]
-async fn client_without_credentials_maps_401_to_auth_required() {
-    let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     Mock::given(method("POST"))
         .and(path("/api/v1/workers/poll"))
         .respond_with(ResponseTemplate::new(401))
+        .expect(2)
         .mount(&server)
         .await;
 
-    let client = WorkerApiClient::new(server.uri());
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "secret");
     let err = client.poll_activities("demo", "w1", 5).await.unwrap_err();
-    assert!(matches!(err, ClientError::AuthRequired));
+    assert!(matches!(err, ClientError::Api { status: 401, .. }));
+}
+
+#[tokio::test]
+async fn refused_credentials_are_an_auth_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/oauth/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("Invalid client credentials"))
+        .mount(&server)
+        .await;
+
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "wrong");
+    let err = client.poll_activities("demo", "w1", 5).await.unwrap_err();
+    assert!(matches!(err, ClientError::Auth { status: 401, .. }));
+
+    // The poll itself was never sent
+    let polls = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/v1/workers/poll")
+        .count();
+    assert_eq!(polls, 0);
 }
 
 // =========================================================================
@@ -192,7 +198,8 @@ async fn complete_sends_usage_entries_and_returns_warnings() {
         .mount(&server)
         .await;
 
-    let client = WorkerApiClient::new(server.uri());
+    token_mock().mount(&server).await;
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "secret");
     let ack = client
         .complete_activity(
             activity_id,
@@ -220,7 +227,8 @@ async fn complete_omits_usage_when_empty() {
         .mount(&server)
         .await;
 
-    let client = WorkerApiClient::new(server.uri());
+    token_mock().mount(&server).await;
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "secret");
     client
         .complete_activity(activity_id, "w1", json!({}), None, &[])
         .await
@@ -256,7 +264,8 @@ async fn fail_sends_error_with_usage_and_cost() {
         .mount(&server)
         .await;
 
-    let client = WorkerApiClient::new(server.uri());
+    token_mock().mount(&server).await;
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "secret");
     let error = ActivityError::retryable("RATE_LIMITED", "provider rate limit")
         .with_cost(dec!(0.01))
         .with_usage(vec![UsageEntry::new("openai", "gpt-5")]);
@@ -279,7 +288,8 @@ async fn conflict_is_a_distinct_error() {
         .mount(&server)
         .await;
 
-    let client = WorkerApiClient::new(server.uri());
+    token_mock().mount(&server).await;
+    let client = WorkerApiClient::with_credentials(server.uri(), "id", "secret");
     let err = client.heartbeat(activity_id, "w1").await.unwrap_err();
     assert!(matches!(err, ClientError::Conflict { .. }));
 }
@@ -298,6 +308,7 @@ async fn spawn_worker(server: &MockServer, worker: Worker) -> tokio::task::JoinH
 #[tokio::test]
 async fn poll_execute_complete_roundtrip() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -352,6 +363,7 @@ async fn poll_execute_complete_roundtrip() {
 #[tokio::test]
 async fn panicking_handler_reports_retryable_failure() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -400,6 +412,7 @@ async fn panicking_handler_reports_retryable_failure() {
 #[tokio::test]
 async fn terminal_error_reports_retryable_false() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -445,6 +458,7 @@ async fn terminal_error_reports_retryable_false() {
 #[tokio::test]
 async fn invalid_typed_params_report_invalid_parameters() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -500,6 +514,7 @@ async fn invalid_typed_params_report_invalid_parameters() {
 #[tokio::test]
 async fn timeout_reports_retryable_timeout_failure() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     // timeout_seconds: 1 → slow handler must be failed with TIMEOUT
@@ -561,6 +576,7 @@ async fn timeout_reports_retryable_timeout_failure() {
 #[tokio::test]
 async fn conflict_on_complete_is_swallowed() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -608,6 +624,7 @@ async fn conflict_on_complete_is_swallowed() {
 #[tokio::test]
 async fn shutdown_drains_in_flight_activity() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -667,6 +684,7 @@ async fn shutdown_drains_in_flight_activity() {
 #[tokio::test]
 async fn drain_deadline_fails_stuck_activity_as_retryable() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))
@@ -725,6 +743,7 @@ async fn drain_deadline_fails_stuck_activity_as_retryable() {
 #[tokio::test]
 async fn heartbeat_conflict_cancels_execution_without_reporting() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     // Long timeout (> 60s) so the heartbeat task spawns; short heartbeat
@@ -799,6 +818,7 @@ async fn heartbeat_conflict_cancels_execution_without_reporting() {
 #[tokio::test]
 async fn heartbeats_sent_for_long_activities() {
     let server = MockServer::start().await;
+    token_mock().mount(&server).await;
     let activity_id = Uuid::now_v7();
 
     Mock::given(method("POST"))

@@ -2,26 +2,33 @@
 #
 # Quickstart (no clone required) — budgeted workflows in two commands:
 #   curl -fsSL https://raw.githubusercontent.com/kruxia/kruxiaflow/main/docker-compose.yml -o docker-compose.yml
-#   KRUXIAFLOW_INSECURE_DEV=true ANTHROPIC_API_KEY=sk-... docker compose up -d
+#   ANTHROPIC_API_KEY=sk-... docker compose up -d
 #
 # Each directory you run this file from is an ISOLATED compose project with its
 # own containers and data volumes. A second cluster on the same machine fails
 # fast on the port bind (default 127.0.0.1:8080) — stop the other cluster, or
 # run this one on different ports via KRUXIAFLOW_PORT / KRUXIAFLOW_MCP_HTTP_PORT.
 #
-# Then submit your first budgeted workflow — no tokens, no auth setup:
+# Then create an API key and submit your first budgeted workflow:
 # see https://github.com/kruxia/kruxiaflow#getting-started
 #
 # In a repo checkout:
 #   docker compose up      # development: auto-loads docker-compose.override.yml (builds from source)
 #   ./docker up            # production mode: explicit -f suppresses the override (pulls images)
 #
-# SECURITY: secure by default — API requests require OAuth2 client credentials.
-# KRUXIAFLOW_INSECURE_DEV=true accepts unauthenticated requests and is for
-# LOCAL EVALUATION ONLY. The API port is published on 127.0.0.1 by default so
-# nothing is reachable from your network. Before deploying anywhere real, set
-# real secrets (see scripts/init.sh or your secret manager) and leave
-# KRUXIAFLOW_INSECURE_DEV unset.
+# SECURITY: every request needs a credential, and no setting turns that off.
+# The API port is published on 127.0.0.1 by default so nothing is reachable
+# from your network.
+#
+# CREDENTIALS: the OAuth client's secret is generated for this install on the
+# first `up` and kept in a volume; no secret in this file works on anyone
+# else's install. The client id is KRUXIAFLOW_CLIENT_ID (default
+# kruxiaflow-local). To read the secret, for a token request or a worker:
+#   docker compose run --rm keygen 'cat /keys/client_secret'
+# For curl, a script or an MCP client, create an API key instead:
+#   docker compose exec -T kruxiaflow /kruxiaflow api-key create --name <name>
+# To use a secret of your own (scripts/init.sh, your secret manager), set
+# KRUXIAFLOW_CLIENT_SECRET before `up`: it is used in place of a generated one.
 #
 # LLM provider (pick any, or none):
 #   ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY — passed through below
@@ -51,22 +58,39 @@ networks:
     internal: true
 
 services:
-  # One-shot: generate a local RSA keypair for JWT signing (kept in a volume;
-  # regenerated only if missing). Uses the postgres image so nothing extra is
-  # pulled. For production, replace the volume contents with managed keys.
+  # One-shot: generate what this install signs tokens with and signs in with,
+  # kept in a volume and generated only if missing:
+  # - an RSA keypair for JWT signing
+  # - the OAuth client's secret. A KRUXIAFLOW_CLIENT_SECRET you set is used in
+  #   its place, and written here so the server reads one file either way.
+  # Uses the postgres image so nothing extra is pulled. For production,
+  # replace the volume contents with managed keys and set your own secret.
   keygen:
     image: postgres:17-bookworm
     entrypoint: ["/bin/sh", "-c"]
+    environment:
+      KRUXIAFLOW_CLIENT_SECRET: ${KRUXIAFLOW_CLIENT_SECRET:-}
     command:
       - |
+        set -e
         if [ ! -f /keys/private.pem ]; then
-          openssl genrsa -out /keys/private.pem 2048 &&
-          openssl rsa -in /keys/private.pem -pubout -out /keys/public.pem &&
-          chmod 644 /keys/private.pem /keys/public.pem &&
+          openssl genrsa -out /keys/private.pem 2048
+          openssl rsa -in /keys/private.pem -pubout -out /keys/public.pem
+          chmod 644 /keys/private.pem /keys/public.pem
           echo "Generated local RSA keypair for JWT signing"
         else
           echo "Keypair exists"
         fi
+        if [ -n "$$KRUXIAFLOW_CLIENT_SECRET" ]; then
+          printf '%s\n' "$$KRUXIAFLOW_CLIENT_SECRET" > /keys/client_secret
+          echo "Client secret taken from KRUXIAFLOW_CLIENT_SECRET"
+        elif [ ! -s /keys/client_secret ]; then
+          openssl rand -hex 32 > /keys/client_secret
+          echo "Generated a client secret for this install"
+        else
+          echo "Client secret exists"
+        fi
+        chmod 644 /keys/client_secret
     volumes:
       - kruxiaflow_keys:/keys
     networks:
@@ -203,24 +227,21 @@ services:
     stop_grace_period: 30s
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-kruxiaflow}:${POSTGRES_PASSWORD:-kruxiaflow-local}@postgres:5432/${POSTGRES_DB:-kruxiaflow}
-      # OAuth client credentials. The defaults are fixed local-development
-      # values (safe only because the port binds 127.0.0.1 by default) —
-      # set real secrets for any deployment (scripts/init.sh generates them).
+      # OAuth client credentials. The secret is this install's own: generated
+      # by the keygen one-shot, or the KRUXIAFLOW_CLIENT_SECRET you set, and
+      # read from its file (see CREDENTIALS in the header). On start the
+      # server gives the client this secret, so a secret an older version of
+      # this file seeded stops working.
       KRUXIAFLOW_CLIENT_ID: ${KRUXIAFLOW_CLIENT_ID:-kruxiaflow-local}
-      KRUXIAFLOW_CLIENT_SECRET: ${KRUXIAFLOW_CLIENT_SECRET:-kruxiaflow-local-dev-secret}
+      KRUXIAFLOW_CLIENT_SECRET_FILE: /secrets/client_secret
       KRUXIAFLOW_OAUTH_TOKEN_ISSUER: ${KRUXIAFLOW_OAUTH_TOKEN_ISSUER:-http://localhost:8080}
       KRUXIAFLOW_OAUTH_TOKEN_AUDIENCE: ${KRUXIAFLOW_OAUTH_TOKEN_AUDIENCE:-kruxiaflow-api}
       # OAuth RSA keys (generated by the keygen one-shot, mounted via _FILE pattern)
       KRUXIAFLOW_OAUTH_RSA_PRIVATE_KEY_PEM_FILE: /secrets/private.pem
       KRUXIAFLOW_OAUTH_RSA_PUBLIC_KEY_PEM_FILE: /secrets/public.pem
-      # INSECURE DEV MODE — local evaluation only (see header). The container
-      # binds 0.0.0.0 internally, hence the mirrored ALLOW_NONLOOPBACK; the
-      # port mapping above publishes it to 127.0.0.1 only.
-      KRUXIAFLOW_INSECURE_DEV: ${KRUXIAFLOW_INSECURE_DEV:-false}
-      KRUXIAFLOW_INSECURE_DEV_ALLOW_NONLOOPBACK: ${KRUXIAFLOW_INSECURE_DEV:-false}
-      # MCP server for AI agents (Claude Code, Cursor, ...). Same RS256 tokens
-      # as the REST API; in insecure dev mode no token is needed. Published on
-      # 127.0.0.1 by the port mapping above.
+      # MCP server for AI agents (Claude Code, Cursor, ...). It takes the same
+      # tokens and API keys as the REST API. Published on 127.0.0.1 by the
+      # port mapping above.
       KRUXIAFLOW_MCP_ENABLED: ${KRUXIAFLOW_MCP_ENABLED:-true}
       # Worker configuration
       KRUXIAFLOW_WORKER_COUNT: ${KRUXIAFLOW_WORKER_COUNT:-20}
