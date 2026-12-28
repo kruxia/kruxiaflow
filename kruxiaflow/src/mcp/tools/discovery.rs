@@ -140,7 +140,8 @@ impl ListActivities {
                     "max_tokens": "Maximum tokens to generate",
                     "temperature": "Sampling temperature",
                     "top_p": "Nucleus sampling",
-                    "stop_sequences": "Optional array of stop sequences"
+                    "stop_sequences": "Optional array of stop sequences",
+                    "provider_options": "Optional provider-specific options. Ollama: think, format, keep_alive, num_ctx and any other model option, all in one flat map. Ignored by other providers"
                 },
                 "outputs": ["result"],
                 "output_shape": "result: {content (the text), model, provider, finish_reason, cost_usd, usage {prompt_tokens, output_tokens, total_tokens, cached_tokens}, budget_skipped_models}. Reference the text as {{step.result.content}}",
@@ -1178,6 +1179,7 @@ activities:
                 "temperature",
                 "top_p",
                 "stop_sequences",
+                "provider_options",
             ],
             &["result"],
         ),

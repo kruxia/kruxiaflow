@@ -383,6 +383,43 @@ parameters:
     - anthropic/claude-3-5-haiku-20241022
 ```
 
+### Ollama Options
+
+`llm_prompt` passes `provider_options` through to Ollama, so any [Ollama parameter](https://github.com/ollama/ollama/blob/main/docs/modelfile.md#valid-parameters-and-values)
+can be set per step:
+
+```yaml
+parameters:
+  model: ollama/gemma4:12b
+  max_tokens: 4096
+  provider_options:
+    think: false      # a thinking model's reasoning otherwise counts against max_tokens
+    num_ctx: 16384    # Ollama's default context window is small
+```
+
+`think` takes `true`, `false`, or a thinking level such as `"low"` or
+`"high"` for models that support levels (the names a model accepts are listed
+by Ollama's `/api/show`). When a model can't think at all, the request is sent
+again without `think` and a warning is logged, so a fallback chain can mix
+thinking and other models.
+
+Values are passed through unchanged. Where a key goes in the request depends on
+its name:
+
+| Keys                                                                                                                               | Sent as                                                                                      |
+|------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| `think`, `format`, `keep_alive`, `truncate`, `shift`, `logprobs`, `top_logprobs`, `raw`, `template`, `suffix`, `images`, `context` | Top-level request fields                                                                     |
+| `model`, `prompt`, `system`, `stream`, `options`                                                                                   | Not sent: `llm_prompt` sets these itself, and a warning is logged                            |
+| Any other key (`num_ctx`, `seed`, `repeat_penalty`, ...)                                                                           | A model option. Ollama skips a name it doesn't know, with a warning only in Ollama's own log |
+
+A model option added in a later Ollama version works without a Kruxia Flow
+change. A new top-level field does not.
+
+`max_tokens`, `temperature`, `top_p` and `stop_sequences` take precedence over
+the same setting in `provider_options` (`num_predict`, `temperature`, `top_p`,
+`stop`). Other providers ignore `provider_options` and log a warning, so a
+fallback chain that mixes Ollama and cloud models can still set them.
+
 ### Model Discovery
 
 Kruxia Flow automatically validates models against Ollama's available models with a 5-minute cache. If you specify a model that doesn't exist, you'll get a clear error:
