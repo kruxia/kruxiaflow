@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`provider_options` on `llm_prompt` (#72).** Provider-specific request
-  options, passed through to Ollama: `think` at the top level of the request,
-  every other key (`num_ctx`, `seed`, `repeat_penalty`, ...) as a model
-  option. A thinking model can now run with `think: false`, so its reasoning
+  options, passed through to Ollama: `think`, `format`, `keep_alive` and its
+  other top-level request fields, and model options (`num_ctx`, `seed`,
+  `repeat_penalty`, ...). A thinking model can now run with `think: false`, so its reasoning
   no longer uses up `max_tokens`, and a step can raise Ollama's context window
   without a Modelfile alias. Explicit `max_tokens`, `temperature`, `top_p` and
-  `stop_sequences` still win. Other providers ignore the options and log a
-  warning. See `docs/ollama-deployment.md`, "Ollama Options".
+  `stop_sequences` still win. A model that can't think is asked again without
+  `think`. Other providers ignore the options and log a warning. See `docs/ollama-deployment.md`, "Ollama Options".
 - **API keys: a credential that a configuration file can hold (#101).** An
   access token lasts 24 hours and its holder renews it. A client that sends
   one fixed `Authorization` header cannot, so an MCP client configured with a

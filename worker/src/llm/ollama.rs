@@ -19,6 +19,40 @@ impl OllamaProvider {
             api_key,
         }
     }
+
+    /// POST a JSON body, with the API key when there is one.
+    async fn post_json(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
+        let mut request = self.client.post(url).json(body);
+        if let Some(api_key) = &self.api_key {
+            request = request.header("Authorization", format!("Bearer {}", api_key));
+        }
+        Ok(request.send().await?)
+    }
+}
+
+/// `provider_options` keys that `/api/generate` takes at the top level of the
+/// request. Ollama ignores them inside `options`, where every other key goes.
+const TOP_LEVEL_OPTIONS: &[&str] = &[
+    "think",
+    "format",
+    "keep_alive",
+    "truncate",
+    "shift",
+    "logprobs",
+    "top_logprobs",
+    "raw",
+    "template",
+    "suffix",
+    "images",
+    "context",
+];
+
+/// Request fields this provider sets itself, so `provider_options` can't.
+const RESERVED_OPTIONS: &[&str] = &["model", "prompt", "system", "stream", "options"];
+
+/// Whether Ollama refused a request because the model can't think.
+fn is_thinking_unsupported(error: &str) -> bool {
+    error.contains("does not support thinking")
 }
 
 /// Map Ollama's `done` / `done_reason` to a finish reason. `done_reason` is
@@ -54,14 +88,18 @@ impl LLMProvider for OllamaProvider {
             "stream": false,
         });
 
-        // Provider options first, so the explicit request fields below win.
-        // `think` is a top-level request field in Ollama; everything else is
-        // a model option.
+        // Provider options first, so the explicit request fields below win
         let mut options = json!({});
         if let Some(provider_options) = &request.provider_options {
             for (key, value) in provider_options {
-                if key == "think" {
-                    body["think"] = value.clone();
+                if RESERVED_OPTIONS.contains(&key.as_str()) {
+                    tracing::warn!(
+                        model = %request.model,
+                        key,
+                        "provider_options cannot set this Ollama request field; ignored"
+                    );
+                } else if TOP_LEVEL_OPTIONS.contains(&key.as_str()) {
+                    body[key] = value.clone();
                 } else {
                     options[key] = value.clone();
                 }
@@ -90,21 +128,28 @@ impl LLMProvider for OllamaProvider {
 
         let url = format!("{}/api/generate", self.base_url);
 
-        let mut req_builder = self
-            .client
-            .post(&url)
-            .header("content-type", "application/json");
-
-        // Add authentication header if API key is provided
-        if let Some(api_key) = &self.api_key {
-            req_builder = req_builder.header("Authorization", format!("Bearer {}", api_key));
-        }
-
-        let response = req_builder.json(&body).send().await?;
+        let mut response = self.post_json(&url, &body).await?;
 
         if !response.status().is_success() {
             let error_text = response.text().await?;
-            return Err(LLMError::ProviderError(error_text));
+            if body.get("think").is_none() || !is_thinking_unsupported(&error_text) {
+                return Err(LLMError::ProviderError(error_text));
+            }
+
+            // A fallback chain sends the same options to every model, and
+            // Ollama refuses `think` on a model that can't. Ask it to answer
+            // without thinking.
+            tracing::warn!(
+                model = %request.model,
+                "Model does not support thinking; retrying without the think option"
+            );
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("think");
+            }
+            response = self.post_json(&url, &body).await?;
+            if !response.status().is_success() {
+                return Err(LLMError::ProviderError(response.text().await?));
+            }
         }
 
         let response_json: serde_json::Value = response.json().await?;
@@ -580,6 +625,106 @@ mod tests {
 
         let response = provider.prompt(&request).await.unwrap();
         assert_eq!(response.content, "ok");
+    }
+
+    fn request_with_options(provider_options: serde_json::Value) -> PromptRequest {
+        PromptRequest {
+            model: "llama3.2".to_string(),
+            prompt: "Hello".to_string(),
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop_sequences: None,
+            provider_options: provider_options.as_object().cloned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_provider_options_go_where_ollama_reads_them() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": "ok", "done": true
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+        let request = request_with_options(json!({
+            "format": "json",
+            "truncate": false,
+            "keep_alive": "10m",
+            "seed": 7,
+            // Set by the provider itself: ignored
+            "model": "other",
+            "prompt": "other",
+            "stream": true,
+            "options": {"num_ctx": 1}
+        }));
+        provider.prompt(&request).await.unwrap();
+
+        let sent = &mock_server.received_requests().await.unwrap()[0];
+        let body: serde_json::Value = sent.body_json().unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "llama3.2",
+                "prompt": "Hello",
+                "stream": false,
+                "format": "json",
+                "truncate": false,
+                "keep_alive": "10m",
+                "options": {"seed": 7}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_think_is_dropped_for_a_model_that_cannot_think() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"think": true})))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "\"llama3.2\" does not support thinking"
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "response": "ok", "done": true
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+        let request = request_with_options(json!({"think": true, "num_ctx": 8192}));
+        let response = provider.prompt(&request).await.unwrap();
+        assert_eq!(response.content, "ok");
+
+        let sent = mock_server.received_requests().await.unwrap();
+        let retry: serde_json::Value = sent[1].body_json().unwrap();
+        assert!(retry.get("think").is_none());
+        assert_eq!(retry["options"]["num_ctx"], 8192);
+    }
+
+    #[tokio::test]
+    async fn test_other_errors_with_think_are_not_retried() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("out of memory"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let provider = OllamaProvider::new(Some(mock_server.uri()), None);
+        let result = provider
+            .prompt(&request_with_options(json!({"think": true})))
+            .await;
+        assert!(result.unwrap_err().to_string().contains("out of memory"));
     }
 
     #[test]

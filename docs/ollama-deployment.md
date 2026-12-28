@@ -385,9 +385,7 @@ parameters:
 
 ### Ollama Options
 
-`llm_prompt` passes `provider_options` through to Ollama. `think` is sent at
-the top level of the request, and every other key goes into Ollama's model
-`options`, so any [Ollama parameter](https://github.com/ollama/ollama/blob/main/docs/modelfile.md#valid-parameters-and-values)
+`llm_prompt` passes `provider_options` through to Ollama, so any [Ollama parameter](https://github.com/ollama/ollama/blob/main/docs/modelfile.md#valid-parameters-and-values)
 can be set per step:
 
 ```yaml
@@ -401,8 +399,21 @@ parameters:
 
 `think` takes `true`, `false`, or a thinking level such as `"low"` or
 `"high"` for models that support levels (the names a model accepts are listed
-by Ollama's `/api/show`). Values are passed through unchanged, so options added
-in later Ollama versions work without a Kruxia Flow change.
+by Ollama's `/api/show`). When a model can't think at all, the request is sent
+again without `think` and a warning is logged, so a fallback chain can mix
+thinking and other models.
+
+Values are passed through unchanged. Where a key goes in the request depends on
+its name:
+
+| Keys                                                                                                                               | Sent as                                                                                      |
+|------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| `think`, `format`, `keep_alive`, `truncate`, `shift`, `logprobs`, `top_logprobs`, `raw`, `template`, `suffix`, `images`, `context` | Top-level request fields                                                                     |
+| `model`, `prompt`, `system`, `stream`, `options`                                                                                   | Not sent: `llm_prompt` sets these itself, and a warning is logged                            |
+| Any other key (`num_ctx`, `seed`, `repeat_penalty`, ...)                                                                           | A model option. Ollama skips a name it doesn't know, with a warning only in Ollama's own log |
+
+A model option added in a later Ollama version works without a Kruxia Flow
+change. A new top-level field does not.
 
 `max_tokens`, `temperature`, `top_p` and `stop_sequences` take precedence over
 the same setting in `provider_options` (`num_predict`, `temperature`, `top_p`,
