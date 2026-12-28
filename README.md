@@ -141,9 +141,11 @@ For the full tour — 15+ examples covering parallel execution, model fallback,
 caching, loops, scheduling, and RAG — clone the repo and run `./docker up --examples`
 (see [Development](#development)). API docs at http://localhost:8080/api/v1/docs.
 
-> **Before deploying anywhere real**: leave `KRUXIAFLOW_INSECURE_DEV` unset and
-> configure real secrets (see the comments in the compose file). Without the
-> flag, Kruxia Flow requires OAuth2 on every request — that's the default.
+> **Before deploying anywhere real**: leave `KRUXIAFLOW_INSECURE_DEV` unset.
+> Without the flag, Kruxia Flow requires a credential on every request — that's
+> the default. The compose file generates a client secret for each install;
+> [Credentials](docs/quickstart.md#credentials) says how to read it or set
+> your own.
 
 ## Key Features
 

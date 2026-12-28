@@ -23,6 +23,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the database directly and need `DATABASE_URL`. A new migration adds the
   `oauth_api_keys` table. See [API Keys](docs/api-reference.md#api-keys).
 
+### Changed
+
+- **`docker-compose.yml` generates the client secret for each install (#102).**
+  Its default was `kruxiaflow-local-dev-secret`, published in this repository,
+  so every install that set no secret had a client anyone could sign in as,
+  kept safe only by the port's bind to `127.0.0.1`. The `keygen` one-shot now
+  writes a random secret to the keys volume on the first `up`, and the server
+  reads it from `KRUXIAFLOW_CLIENT_SECRET_FILE`. A `KRUXIAFLOW_CLIENT_SECRET`
+  you set is still used, in place of a generated one. Read the secret with
+  `docker compose run --rm keygen 'cat /keys/client_secret'`; see
+  [Credentials](docs/quickstart.md#credentials). **Upgrading:** an install
+  that was seeded with the published secret gets the generated one at its
+  first start with this file and this version's image, and the published
+  secret stops working there. Use this file with `kruxia/kruxiaflow` 0.17.0
+  or later: an older server leaves the client it finds as it is, and its
+  built-in worker then cannot sign in.
+- **Seeding a client makes its secret the one given (#102).**
+  `kruxiaflow seed-client` and `kruxiaflow serve --seed-client` used to skip a
+  client that existed, whatever its secret. A server started with a secret
+  other than the stored one then ran no built-in worker (every poll was
+  refused, and only the log said so), and the old secret went on working.
+  Seeding now replaces the secret of a client that has another, logs a
+  warning, and keeps the client's id. A client that has the secret given is
+  left as it is. `--force` still deletes the client and creates it again.
+  Access tokens issued before a secret is replaced stay valid until they
+  expire.
+
 ## [0.16.1] - 2026-12-24
 
 ### Fixed

@@ -18,14 +18,14 @@ KRUXIAFLOW_INSECURE_DEV=true ANTHROPIC_API_KEY=your-key-here docker compose up -
 set any of them, or none.
 
 This runs Kruxia Flow (API + orchestrator + worker) and PostgreSQL. Two
-one-shot init containers generate a local RSA keypair and fetch the LLM
-pricing catalog used for budget enforcement.
+one-shot init containers generate this install's RSA keypair and client
+secret, and fetch the LLM pricing catalog used for budget enforcement.
 
 > **Local evaluation only.** `KRUXIAFLOW_INSECURE_DEV=true` accepts
 > unauthenticated requests. The API port is published on `127.0.0.1`, so
 > nothing is reachable from your network. Before deploying anywhere real,
-> leave the flag unset and configure real credentials — see the comments in
-> the compose file.
+> leave the flag unset: every request then needs a credential. See
+> [Credentials](#credentials).
 
 ```bash
 # Verify it's up
@@ -91,6 +91,36 @@ from `config/llm_models.yaml` — the whole pipeline runs locally.
 > CI moves it only when a release is tagged, never for in-between `main`
 > builds. For production deployments, pin an explicit version
 > (e.g. `kruxia/kruxiaflow:0.7.0`) so upgrades happen on your schedule.
+
+## Credentials
+
+The compose file has no secret in it. On the first `up` it generates a client
+secret for this install and keeps it in a volume, beside the signing keys. The
+client id is `kruxiaflow-local` (`KRUXIAFLOW_CLIENT_ID`). Read the secret to
+request a token or to run a worker:
+
+```bash
+export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+export KRUXIAFLOW_CLIENT_SECRET=$(docker compose run --rm keygen 'cat /keys/client_secret')
+
+curl -s -X POST http://localhost:8080/api/v1/oauth/token \
+  -d "grant_type=client_credentials&client_id=$KRUXIAFLOW_CLIENT_ID&client_secret=$KRUXIAFLOW_CLIENT_SECRET" \
+  | jq -r .access_token
+```
+
+- **A secret of your own.** Set `KRUXIAFLOW_CLIENT_SECRET` before `up` (the
+  `./docker` script does, from `.env`). It is used in place of a generated
+  one. To change the secret of an install that is running, set it, run
+  `docker compose up -d`, then `docker compose restart kruxiaflow`: the
+  server gives the client the new secret when it starts.
+- **An install from before the secret was generated.** It was seeded with a
+  secret that was published in the compose file. The first start with this
+  file and `kruxia/kruxiaflow` 0.17.0 or later replaces it with the
+  generated one, and the published secret stops working. Anything you
+  configured with the old secret needs the new one.
+- **A client that cannot renew a token**, such as an MCP client, takes an
+  [API key](api-reference.md#api-keys):
+  `docker compose exec kruxiaflow /kruxiaflow api-key create --name <name>`.
 
 ## Working from a checkout
 
