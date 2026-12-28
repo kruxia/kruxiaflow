@@ -12,8 +12,10 @@
 //!   nothing is lost or double-completed.
 //!
 //! ```sh
-//! kruxiaflow serve --insecure-dev
-//! KRUXIAFLOW_API_URL=http://localhost:8080 cargo run --example graceful_drain
+//! export KRUXIAFLOW_API_URL=http://localhost:8080
+//! export KRUXIAFLOW_CLIENT_ID=kruxiaflow-local
+//! export KRUXIAFLOW_CLIENT_SECRET=...   # the server's client secret
+//! cargo run --example graceful_drain
 //! ```
 
 use kruxiaflow_worker::{ActivityContext, ActivityResult, Worker, WorkerConfig};

@@ -11,7 +11,7 @@ use std::time::Duration;
 /// |------------------------------------------|----------|----------------|
 /// | `KRUXIAFLOW_API_URL`                     | yes      | —              |
 /// | `KRUXIAFLOW_CLIENT_ID`                   | yes*     | —              |
-/// | `KRUXIAFLOW_CLIENT_SECRET`               | yes*     | —              |
+/// | `KRUXIAFLOW_CLIENT_SECRET`               | yes      | —              |
 /// | `KRUXIAFLOW_WORKER`                      | no       | inferred from registered activities |
 /// | `KRUXIAFLOW_WORKER_ID`                   | no       | auto-generated |
 /// | `KRUXIAFLOW_WORKER_POLL_MAX_ACTIVITIES`  | no       | 10             |
@@ -22,8 +22,6 @@ use std::time::Duration;
 /// | `KRUXIAFLOW_WORKER_SHUTDOWN_TIMEOUT`     | no       | 30 (seconds)   |
 /// | `KRUXIAFLOW_WORKER_WAKE`                 | no       | sse            |
 /// | `KRUXIAFLOW_WORKER_WAKE_POLL_INTERVAL`   | no       | 5 (seconds)    |
-///
-/// \* not required when the server runs in dev mode (`--insecure-dev`).
 ///
 /// # Wake stream
 ///
@@ -69,11 +67,11 @@ pub struct WorkerConfig {
     /// before failing them as retryable so they re-queue
     pub shutdown_timeout: Duration,
 
-    /// OAuth client id; `None` for a dev-mode server
-    pub client_id: Option<String>,
+    /// OAuth client id (required)
+    pub client_id: String,
 
-    /// OAuth client secret; `None` for a dev-mode server
-    pub client_secret: Option<String>,
+    /// OAuth client secret (required)
+    pub client_secret: String,
 
     /// How the worker learns that work may be available
     pub wake: WakeMode,
@@ -121,8 +119,8 @@ impl Default for WorkerConfig {
             activity_timeout: Duration::from_secs(300),
             heartbeat_interval: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(30),
-            client_id: None,
-            client_secret: None,
+            client_id: String::new(),
+            client_secret: String::new(),
             wake: WakeMode::default(),
             wake_poll_interval: Duration::from_secs(5),
         }
@@ -197,8 +195,8 @@ impl WorkerConfig {
         if let Some(d) = env_seconds("KRUXIAFLOW_WORKER_WAKE_POLL_INTERVAL")? {
             config.wake_poll_interval = d;
         }
-        config.client_id = env_nonempty("KRUXIAFLOW_CLIENT_ID");
-        config.client_secret = env_nonempty("KRUXIAFLOW_CLIENT_SECRET");
+        config.client_id = env_nonempty("KRUXIAFLOW_CLIENT_ID").unwrap_or_default();
+        config.client_secret = env_nonempty("KRUXIAFLOW_CLIENT_SECRET").unwrap_or_default();
 
         config.validate()?;
         Ok(config)
@@ -211,7 +209,7 @@ impl WorkerConfig {
         }
     }
 
-    /// Validate invariants (counts positive, credentials all-or-nothing).
+    /// Validate invariants (counts positive, credentials present).
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.api_url.is_empty() {
             return Err(ConfigError::MissingApiUrl);
@@ -228,8 +226,8 @@ impl WorkerConfig {
                 reason: "must be > 0".to_string(),
             });
         }
-        if self.client_id.is_some() != self.client_secret.is_some() {
-            return Err(ConfigError::PartialCredentials);
+        if self.client_id.is_empty() || self.client_secret.is_empty() {
+            return Err(ConfigError::MissingCredentials);
         }
         if self.wake_poll_interval.is_zero() {
             return Err(ConfigError::InvalidValue {
@@ -271,8 +269,8 @@ impl WorkerConfigBuilder {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Self {
-        self.config.client_id = Some(client_id.into());
-        self.config.client_secret = Some(client_secret.into());
+        self.config.client_id = client_id.into();
+        self.config.client_secret = client_secret.into();
         self
     }
 
@@ -381,7 +379,7 @@ mod tests {
         assert_eq!(config.heartbeat_interval, Duration::from_secs(30));
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
         assert!(config.worker_id.starts_with("worker_"));
-        assert!(config.client_id.is_none());
+        assert!(config.client_id.is_empty());
     }
 
     #[test]
@@ -421,38 +419,38 @@ mod tests {
                 assert_eq!(config.activity_timeout, Duration::from_secs(120));
                 assert_eq!(config.heartbeat_interval, Duration::from_secs(15));
                 assert_eq!(config.shutdown_timeout, Duration::from_secs(10));
-                assert_eq!(config.client_id.as_deref(), Some("client"));
-                assert_eq!(config.client_secret.as_deref(), Some("secret"));
+                assert_eq!(config.client_id, "client");
+                assert_eq!(config.client_secret, "secret");
             },
         );
     }
 
     #[test]
-    fn from_env_without_credentials_is_valid() {
+    fn from_env_without_credentials_is_rejected() {
         with_env_vars(
             vec![("KRUXIAFLOW_API_URL", "http://localhost:8080")],
             || {
-                let config = WorkerConfig::from_env().unwrap();
-                assert!(config.client_id.is_none());
-                assert!(config.client_secret.is_none());
+                assert!(matches!(
+                    WorkerConfig::from_env(),
+                    Err(ConfigError::MissingCredentials)
+                ));
             },
         );
     }
 
     #[test]
-    fn from_env_partial_credentials_rejected() {
-        with_env_vars(
-            vec![
-                ("KRUXIAFLOW_API_URL", "http://localhost:8080"),
-                ("KRUXIAFLOW_CLIENT_ID", "client"),
-            ],
-            || {
-                assert!(matches!(
-                    WorkerConfig::from_env(),
-                    Err(ConfigError::PartialCredentials)
-                ));
-            },
-        );
+    fn from_env_with_one_credential_is_rejected() {
+        for only in ["KRUXIAFLOW_CLIENT_ID", "KRUXIAFLOW_CLIENT_SECRET"] {
+            with_env_vars(
+                vec![("KRUXIAFLOW_API_URL", "http://localhost:8080"), (only, "x")],
+                || {
+                    assert!(matches!(
+                        WorkerConfig::from_env(),
+                        Err(ConfigError::MissingCredentials)
+                    ));
+                },
+            );
+        }
     }
 
     #[test]

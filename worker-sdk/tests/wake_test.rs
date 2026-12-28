@@ -70,6 +70,7 @@ impl MockServer {
         });
 
         let app = Router::new()
+            .route("/api/v1/oauth/token", post(token_handler))
             .route("/api/v1/workers/poll", post(poll_handler))
             .route("/api/v1/workers/wake", get(wake_handler))
             .with_state(inner.clone());
@@ -143,6 +144,15 @@ impl MockServer {
     }
 }
 
+/// Every worker signs in before its first request
+async fn token_handler() -> Json<Value> {
+    Json(json!({
+        "access_token": "wake_test_token",
+        "token_type": "Bearer",
+        "expires_in": 3600
+    }))
+}
+
 async fn poll_handler(State(mock): State<Arc<MockInner>>) -> Json<Value> {
     mock.polls.lock().unwrap().push(Instant::now());
     let reply = mock
@@ -204,6 +214,8 @@ fn config(server: &MockServer) -> WorkerConfig {
         api_url: server.url.clone(),
         worker: "demo".to_string(),
         worker_id: "wake_test_worker".to_string(),
+        client_id: "id".to_string(),
+        client_secret: "secret".to_string(),
         poll_interval: Duration::from_millis(50),
         wake_poll_interval: Duration::from_secs(30),
         shutdown_timeout: Duration::from_secs(5),

@@ -88,11 +88,10 @@ stateDiagram-v2
 
 ## A First Example
 
-The examples on this page use a local server started with
-`kruxiaflow serve --insecure-dev` (or the [Quick Start](quickstart.md)'s
-`KRUXIAFLOW_INSECURE_DEV=true docker compose up -d`), so they send no token.
-Against a server with authentication, add `-H "Authorization: Bearer $TOKEN"`
-to each request (see [Authentication](api-reference.md#authentication)).
+The examples on this page use the local server the [Quick Start](quickstart.md)
+starts, and send the API key it creates, held in `KRUXIAFLOW_TOKEN`. An access
+token goes in the same header (see
+[Authentication](api-reference.md#authentication)).
 
 This workflow prepares a request, waits for someone to approve it, then
 records the decision. Each step uses the std worker's `echo` activity, which
@@ -133,9 +132,11 @@ Deploy it and start a run:
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/workflow_definitions \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: text/yaml" --data-binary @budget_approval.yaml; echo
 
 WORKFLOW_ID=$(curl -s -X POST http://localhost:8080/api/v1/workflows \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"definition_name": "budget_approval", "input": {"amount": 50000}}' \
   | jq -r .workflow_id); echo $WORKFLOW_ID
@@ -144,7 +145,8 @@ WORKFLOW_ID=$(curl -s -X POST http://localhost:8080/api/v1/workflows \
 `await_approval` is now waiting, and the workflow is running:
 
 ```bash
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID | \
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | \
   jq -c '.status, [.activities[] | {activity_key, status}]'
 ```
 
@@ -157,6 +159,7 @@ Approve it:
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/signal \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"activity_key": "await_approval", "event_name": "approval",
        "data": {"approved": true, "approver": "dana@example.com"}}'
@@ -170,7 +173,8 @@ curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/signal \
 `await_approval`'s output, and the workflow completes:
 
 ```bash
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID | \
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | \
   jq -c '.status, (.activities[] | select(.activity_key == "record") | .outputs[0].value)'
 ```
 
@@ -242,7 +246,8 @@ lists running workflows (waiting ones among them), and
 `GET /api/v1/workflows/:workflow_id` shows each step's status:
 
 ```bash
-curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID | \
+curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | \
   jq -c '[.activities[] | select(.status == "waiting") | .activity_key]'
 ```
 
@@ -431,6 +436,7 @@ Deploy it and start a run as in [the first example](#a-first-example) (with
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/signal \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"activity_key": "publish", "event_name": "publish",
        "data": {"hold": "5s", "note": "after the demo"}}'
@@ -548,6 +554,7 @@ To give up a wait that nobody will answer, cancel its workflow:
 
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/cancel \
+  -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"reason": "Draft withdrawn by its author"}'
 ```
@@ -624,13 +631,15 @@ for data in '{"approved": false, "comment": "tighten the intro"}' \
             '{"approved": false, "comment": "one more pass"}' \
             '{"approved": true}'; do
   # Wait for the next round's wait: review waiting, with a new started_at
-  until since=$(curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID | jq -r \
+  until since=$(curl -s http://localhost:8080/api/v1/workflows/$WORKFLOW_ID \
+    -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" | jq -r \
           '.activities[] | select(.activity_key == "review" and .status == "waiting") | .started_at') &&
         [ -n "$since" ] && [ "$since" != "$last" ]; do
     sleep 0.5
   done
   last=$since
   curl -s -X POST http://localhost:8080/api/v1/workflows/$WORKFLOW_ID/signal \
+    -H "Authorization: Bearer $KRUXIAFLOW_TOKEN" \
     -H "Content-Type: application/json" \
     -d "{\"activity_key\": \"review\", \"event_name\": \"review\", \"data\": $data}" |
     jq -e '.signaled' >/dev/null || { echo "not signaled"; break; }

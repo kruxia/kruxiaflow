@@ -637,7 +637,7 @@ mod tests {
         };
         let poller = WorkerPoller::new(
             config,
-            WorkerApiClient::new("http://localhost:8080"),
+            WorkerApiClient::with_credentials("http://localhost:8080", "id", "secret"),
             Arc::new(ActivityRegistry::new()),
         );
         assert_eq!(poller.semaphore.available_permits(), 32);
@@ -667,7 +667,8 @@ mod tests {
     async fn shutdown_before_work_drains_immediately() {
         let poller = WorkerPoller::new(
             test_config(),
-            WorkerApiClient::new("http://localhost:1"), // unreachable; never polled
+            // unreachable; never polled
+            WorkerApiClient::with_credentials("http://localhost:1", "id", "secret"),
             Arc::new(ActivityRegistry::new()),
         );
         poller.shutdown_token().cancel();

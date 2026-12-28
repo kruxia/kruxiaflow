@@ -201,8 +201,8 @@ async fn test_yaml_workflow_end_to_end_with_healthcheck(pool: PgPool) {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some("test_worker".to_string()),
-        client_secret: Some("test_worker_secret".to_string()),
+        client_id: "test_worker".to_string(),
+        client_secret: "test_worker_secret".to_string(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };
@@ -536,8 +536,8 @@ async fn test_conditional_branching_workflow(pool: PgPool) {
         max_concurrent_activities: 16,
         activity_timeout: Duration::from_secs(30),
         heartbeat_interval: Duration::from_secs(30),
-        client_id: Some("test_worker".to_string()),
-        client_secret: Some("test_worker_secret".to_string()),
+        client_id: "test_worker".to_string(),
+        client_secret: "test_worker_secret".to_string(),
         shutdown_timeout: Duration::from_secs(30),
         ..WorkerConfig::default()
     };

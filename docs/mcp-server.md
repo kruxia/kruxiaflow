@@ -44,30 +44,9 @@ The MCP endpoint is `http://<host>:8081/mcp` (Streamable HTTP).
 
 ### Claude Code
 
-With the quickstart's insecure dev mode
-(`KRUXIAFLOW_INSECURE_DEV=true docker compose up -d`), no token is needed:
-
-```bash
-claude mcp add --transport http kruxiaflow http://localhost:8081/mcp
-```
-
-Or check a `.mcp.json` into your project (this repository ships one):
-
-```json
-{
-  "mcpServers": {
-    "kruxiaflow": {
-      "type": "http",
-      "url": "http://localhost:8081/mcp"
-    }
-  }
-}
-```
-
-With authentication enabled (any non-dev deployment), give the client an
-[API key](api-reference.md#api-keys). An MCP client sends the one header it is
-configured with and cannot renew an access token, which lasts 24 hours; a key
-works until it is revoked:
+Give the client an [API key](api-reference.md#api-keys). An MCP client sends
+the one header it is configured with and cannot renew an access token, which
+lasts 24 hours; a key works until it is revoked:
 
 ```bash
 KEY=$(kruxiaflow api-key create --name claude-code)
@@ -80,6 +59,22 @@ claude mcp add --transport http kruxiaflow http://localhost:8081/mcp \
 
 Give each client its own key, named for the client, so that one can be revoked
 without the others: `kruxiaflow api-key revoke --name claude-code`.
+
+A project's `.mcp.json` can hold the same configuration. Keep the key out of
+the file, which is usually checked in: Claude Code expands `${VAR}` from the
+environment.
+
+```json
+{
+  "mcpServers": {
+    "kruxiaflow": {
+      "type": "http",
+      "url": "http://localhost:8081/mcp",
+      "headers": { "Authorization": "Bearer ${KRUXIAFLOW_TOKEN}" }
+    }
+  }
+}
+```
 
 ### Cursor
 
@@ -96,12 +91,10 @@ without the others: `kruxiaflow api-key revoke --name claude-code`.
 }
 ```
 
-Omit `headers` in dev mode.
-
 ### Any MCP client
 
 Point any Streamable-HTTP-capable MCP client at `http://localhost:8081/mcp`
-with an `Authorization: Bearer <API key>` header (not needed in dev mode).
+with an `Authorization: Bearer <API key>` header.
 
 ## Authentication
 
@@ -111,11 +104,9 @@ which is what a client's configuration should hold, or an RS256 access token
 issued by `POST /api/v1/oauth/token`. There is no separate MCP secret or MCP
 token type.
 
-In insecure dev mode (`KRUXIAFLOW_INSECURE_DEV=true`) the MCP server accepts
-unauthenticated connections, matching the REST API and WebSocket surfaces.
-The same loopback guard applies: a non-loopback MCP bind requires the explicit
-`--insecure-dev-allow-nonloopback` opt-in (the compose file sets it and
-publishes the port on `127.0.0.1` only).
+The MCP server does not start without the authentication service, and no
+setting lets a connection in without a credential. A credential it refuses is
+answered with an error, never with access.
 
 ## Tools (23)
 
