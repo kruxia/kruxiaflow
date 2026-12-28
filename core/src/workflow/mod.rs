@@ -15,8 +15,8 @@ pub use definition::{
 };
 
 pub use output_query_service::{
-    ActivityOutputResult, ActivityOutputSummary, FileInfo, OutputQueryError, OutputQueryResult,
-    OutputQueryService, WorkflowOutputResult,
+    ActivityOutputResult, ActivityOutputSummary, FileInfo, IterationOutput, OutputQueryError,
+    OutputQueryResult, OutputQueryService, WorkflowOutputResult,
 };
 
 pub use outputs::{ActivityOutput, ActivityOutputDefinition, OutputType};

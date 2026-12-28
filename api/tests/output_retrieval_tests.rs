@@ -295,62 +295,92 @@ async fn test_get_activity_output_success(pool: PgPool) {
     assert_eq!(body.output.as_ref().unwrap()["result"], "step1 output");
 }
 
-#[sqlx::test(migrations = "../migrations")]
-async fn test_get_activity_output_returns_every_loop_round(pool: PgPool) {
-    let server = setup_test_server(pool.clone()).await;
-    let token = get_test_token(&server).await;
-
-    let def_name = "test_activity_output_rounds";
-    deploy_test_workflow(&server, &token, def_name).await;
-    let workflow_id = submit_workflow(&server, &token, def_name).await;
-
-    // An iteration-scoped activity after three rounds
-    let state_json = json!({
-        "status": "completed",
-        "iteration": 3,
-        "outputs": {"result": "round 2"},
-        "iteration_outputs": {"result": ["round 0", "round 1", "round 2"]},
-        "completed_at": "2025-12-05T10:00:00Z",
-        "depends_on": []
-    });
+/// Replace one activity's stored state.
+async fn set_activity_state(
+    pool: &PgPool,
+    workflow_id: Uuid,
+    activity_key: &str,
+    state: serde_json::Value,
+) {
     sqlx::query(
         "UPDATE workflows SET activities = jsonb_set(activities, $2::text[], $3::jsonb) WHERE id = $1",
     )
     .bind(workflow_id)
-    .bind(["step1"])
-    .bind(state_json)
-    .execute(&pool)
+    .bind([activity_key])
+    .bind(state)
+    .execute(pool)
     .await
-    .unwrap();
+    .expect("Failed to set activity state");
+}
 
+#[sqlx::test(migrations = "../migrations")]
+async fn test_get_activity_output_returns_every_loop_round(pool: PgPool) {
+    let server = setup_test_server(pool.clone()).await;
+    let token = get_test_token(&server).await;
     let auth = HeaderValue::from_str(&format!("Bearer {}", token)).unwrap();
-    let response = server
-        .get(&format!(
-            "/api/v1/workflows/{}/activities/step1/output",
-            workflow_id
-        ))
-        .add_header(HeaderName::from_static("authorization"), auth.clone())
-        .await;
-    assert_eq!(response.status_code(), StatusCode::OK);
-    let body: GetActivityOutputResponse = response.json();
-    assert_eq!(body.output.as_ref().unwrap()["result"], "round 2");
-    let rounds = &body.iteration_outputs.as_ref().expect("iteration_outputs")["result"];
+
+    let def_name = "test_activity_output_rounds";
+    deploy_test_workflow(&server, &token, def_name).await;
+    let workflow_id = submit_workflow(&server, &token, def_name).await;
+    let url = format!("/api/v1/workflows/{workflow_id}/activities/step1/output");
+    let get = |query: &str| {
+        server
+            .get(&format!("{url}{query}"))
+            .add_header(HeaderName::from_static("authorization"), auth.clone())
+    };
+
+    // Three rounds; only round 1 returned `error`
+    let looped = |status: &str| {
+        json!({
+            "status": status,
+            "iteration": 3,
+            "outputs": [{"name": "result", "type": "value", "value": "round 2"}],
+            "iteration_outputs": {"result": ["round 0", "round 1", "round 2"], "error": ["oops"]},
+            "iteration_output_rounds": {"result": [0, 1, 2], "error": [1]},
+        })
+    };
+    let expected = json!([
+        {"iteration": 0, "outputs": {"result": "round 0"}},
+        {"iteration": 1, "outputs": {"result": "round 1", "error": "oops"}},
+        {"iteration": 2, "outputs": {"result": "round 2"}},
+    ]);
+
+    // Between rounds, after a failure and at the end, the rounds are readable
+    for status in ["pending", "failed", "skipped", "completed"] {
+        set_activity_state(&pool, workflow_id, "step1", looped(status)).await;
+        let response = get("?iterations=all").await;
+        assert_eq!(response.status_code(), StatusCode::OK, "{status}");
+        let body: serde_json::Value = response.json();
+        assert_eq!(body["status"], status);
+        assert_eq!(body["iterations"], expected, "{status}");
+        assert_eq!(body["output"][0]["value"], "round 2");
+        assert!(body["workflow_status"].is_string());
+    }
+
+    // Without the parameter nothing changes: no history, and an activity that
+    // has not completed has no output
+    let body: serde_json::Value = get("").await.json();
+    assert!(body.get("iterations").is_none());
+    assert!(body.get("workflow_status").is_none());
+    set_activity_state(&pool, workflow_id, "step1", looped("pending")).await;
+    assert_eq!(get("").await.status_code(), StatusCode::BAD_REQUEST);
+
+    // An unknown value is refused
     assert_eq!(
-        rounds,
-        &vec![json!("round 0"), json!("round 1"), json!("round 2")]
+        get("?iterations=some").await.status_code(),
+        StatusCode::BAD_REQUEST
     );
 
-    // A plain activity has no iteration_outputs in the response
+    // An activity without a history has no `iterations`, and still has to
+    // complete first
     complete_activity_with_output(&pool, workflow_id, "step1").await;
-    let response = server
-        .get(&format!(
-            "/api/v1/workflows/{}/activities/step1/output",
-            workflow_id
-        ))
-        .add_header(HeaderName::from_static("authorization"), auth)
-        .await;
-    let raw: serde_json::Value = response.json();
-    assert!(raw.get("iteration_outputs").is_none());
+    let body: serde_json::Value = get("?iterations=all").await.json();
+    assert!(body.get("iterations").is_none());
+    add_pending_activity(&pool, workflow_id, "step1", vec![]).await;
+    assert_eq!(
+        get("?iterations=all").await.status_code(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[sqlx::test(migrations = "../migrations")]

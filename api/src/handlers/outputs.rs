@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -23,20 +23,39 @@ use kruxiaflow_core::workflow::{OutputQueryError, OutputQueryService};
 use std::pin::Pin;
 use uuid::Uuid;
 
+/// Which loop rounds an activity output request returns
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IterationsFilter {
+    /// Every finished round
+    All,
+}
+
+/// Query parameters for getting an activity's output
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+pub struct ActivityOutputParams {
+    /// `all` adds every finished round of an `iteration_scoped` activity
+    #[param(inline)]
+    pub iterations: Option<IterationsFilter>,
+}
+
 /// Get activity output
 ///
 /// Endpoint: GET /api/v1/workflows/{workflow_id}/activities/{activity_key}/output
 ///
 /// Returns the output, cost, and files for a completed activity.
 /// Returns 404 if the workflow or activity doesn't exist.
-/// Returns 400 if the activity is not yet completed.
+/// Returns 400 if the activity is not yet completed, except that
+/// `iterations=all` returns the finished rounds of an `iteration_scoped`
+/// activity whatever its status.
 #[utoipa::path(
     get,
     path = "/api/v1/workflows/{workflow_id}/activities/{activity_key}/output",
     tag = "Outputs",
     params(
         ("workflow_id" = Uuid, Path, description = "Workflow ID"),
-        ("activity_key" = String, Path, description = "Activity key")
+        ("activity_key" = String, Path, description = "Activity key"),
+        ActivityOutputParams
     ),
     responses(
         (status = 200, description = "Activity output retrieved", body = GetActivityOutputResponse),
@@ -60,11 +79,17 @@ pub async fn get_activity_output(
     State(state): State<AppState>,
     Extension(claims): Extension<ValidatedClaims>,
     Path((workflow_id, activity_key)): Path<(Uuid, String)>,
+    Query(params): Query<ActivityOutputParams>,
 ) -> ApiResult<Json<GetActivityOutputResponse>> {
     let service = OutputQueryService::new(state.db_pool.clone());
 
     let result = service
-        .get_activity_output(workflow_id, &activity_key, state.workflow_storage.as_ref())
+        .get_activity_output(
+            workflow_id,
+            &activity_key,
+            params.iterations == Some(IterationsFilter::All),
+            state.workflow_storage.as_ref(),
+        )
         .await
         .map_err(|e| match e {
             OutputQueryError::WorkflowNotFound(id) => {
@@ -553,6 +578,7 @@ mod tests {
             State(state),
             Extension(test_claims()),
             Path((workflow_id, "step1".to_string())),
+            Query(ActivityOutputParams::default()),
         )
         .await;
 

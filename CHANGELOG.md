@@ -10,12 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Every round of a loop step over REST (#76).**
-  `GET /api/v1/workflows/{id}/activities/{key}/output` now returns
-  `iteration_outputs` for an `iteration_scoped: true` activity: every round's
-  outputs grouped by name, one entry per round, the same list templates read
-  as `{{ step.result }}`. Before this only templates could see earlier rounds,
-  and the REST API returned the last one. The field is absent for other
-  activities.
+  `GET /api/v1/workflows/{id}/activities/{key}/output?iterations=all` returns
+  `iterations` for an `iteration_scoped: true` activity: every finished round,
+  with its number and its outputs by name. Before this only templates could see
+  earlier rounds, and the REST API returned the last one. It answers while the
+  loop runs and after the activity failed, and `workflow_status` says whether
+  more rounds can follow. Without the parameter the response is unchanged. The
+  MCP tool `get_activity_output` takes `include_iterations`.
 - **API keys: a credential that a configuration file can hold (#101).** An
   access token lasts 24 hours and its holder renews it. A client that sends
   one fixed `Authorization` header cannot, so an MCP client configured with a

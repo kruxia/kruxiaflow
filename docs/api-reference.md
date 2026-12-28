@@ -833,46 +833,74 @@ Returns output from a specific activity, including file references.
 {
   "workflow_id": "550e8400-e29b-41d4-a716-446655440000",
   "activity_key": "authorize_card",
-  "output": {
-    "authorization_id": "auth_123",
-    "approved": true
-  },
-  "cost_usd": 0.015,
+  "status": "completed",
+  "output": [
+    {
+      "name": "result",
+      "type": "value",
+      "value": {"authorization_id": "auth_123", "approved": true}
+    }
+  ],
+  "cost_usd": "0.015",
+  "completed_at": "2025-11-06T10:00:01Z",
   "files": [
     {
-      "name": "receipt.pdf",
+      "filename": "receipt.pdf",
       "size": 2048,
       "content_type": "application/pdf",
-      "created_at": "2025-11-06T10:00:01Z"
+      "download_url": "/api/v1/workflows/550e8400-e29b-41d4-a716-446655440000/activities/authorize_card/files/receipt.pdf"
     }
   ]
 }
 ```
 
-For an `iteration_scoped: true` activity (see [Loops](loops-guide.md)),
-`output` holds the last round, and `iteration_outputs` holds every round,
-grouped by output name, one entry per round in order. It's the same list a
-template reads as `{{ step.result }}`:
+`output` is a list, one entry per output the activity returned. For a loop
+activity it holds the latest finished round.
+
+**Query Parameters**:
+
+| Parameter    | Type   | Description                                                                  |
+|--------------|--------|------------------------------------------------------------------------------|
+| `iterations` | string | `all` adds every finished round of an `iteration_scoped: true` loop activity |
+
+**Every round of a loop.** With `?iterations=all`, an `iteration_scoped: true`
+activity (see [Loops](loops-guide.md#iteration-scoped-storage)) also returns
+its rounds, in order:
 
 ```json
 {
   "activity_key": "rewrite",
-  "output": {"result": {"content": "Third section, rewritten"}},
-  "iteration_outputs": {
-    "result": [
-      {"content": "First section, rewritten"},
-      {"content": "Second section, rewritten"},
-      {"content": "Third section, rewritten"}
-    ]
-  }
+  "status": "pending",
+  "output": [
+    {"name": "result", "type": "value", "value": {"content": "Second section, rewritten"}}
+  ],
+  "iterations": [
+    {"iteration": 0, "outputs": {"result": {"content": "First section, rewritten"}}},
+    {"iteration": 1, "outputs": {"result": {"content": "Second section, rewritten"}}}
+  ],
+  "workflow_status": "running"
 }
 ```
 
-`iteration_outputs` is absent for other activities. `GET /api/v1/workflows/:workflow_id`
-shows only each activity's latest output.
+- **Each entry is one finished round.** `iteration` is its number, from 0, and
+  `outputs` holds its outputs by name. An output the round didn't return is
+  absent.
+- **It works before the activity has completed.** A looping activity is
+  `pending` between rounds, and one that failed keeps the rounds it finished
+  before the failure. Before the first round ends, the list is empty.
+- **The list can still grow until `workflow_status` is `completed`, `failed` or
+  `cancelled`.** The activity's own `status` doesn't show it: in a loop of
+  several activities, each is `completed` while the others run. After `failed`
+  or `cancelled`, a round a worker was already running can still be added.
+- **The whole history comes back in one response,** so a long loop with large
+  outputs makes a large one.
+- **Other activities have no `iterations`,** and must have completed.
+- **Rounds finished before upgrading to the version that added this** have no
+  stored numbers. An output that some of those rounds left out is numbered
+  from 0, so it can appear under an earlier round than its own.
 
 **Error Responses**:
-- `400 Bad Request` - Activity not completed
+- `400 Bad Request` - Activity not completed (except with `iterations=all`, above), or an unknown `iterations` value
 - `404 Not Found` - Workflow or activity not found
 
 ### Download Activity File
