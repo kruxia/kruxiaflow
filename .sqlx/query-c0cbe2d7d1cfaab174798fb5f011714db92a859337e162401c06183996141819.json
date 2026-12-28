@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE oauth_api_keys\n        SET revoked_at = NOW()\n        WHERE name = $1 AND revoked_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c0cbe2d7d1cfaab174798fb5f011714db92a859337e162401c06183996141819"
+}
