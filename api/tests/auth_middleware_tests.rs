@@ -805,3 +805,165 @@ async fn test_an_api_key_cannot_create_users(pool: PgPool) {
 
     assert_eq!(response.status_code(), StatusCode::FORBIDDEN);
 }
+
+// ============================================================================
+// The connection after a refused request
+// ============================================================================
+//
+// The middleware refuses a request without reading its body. A server that
+// answers before the body has arrived closes the connection afterwards, and
+// unless the answer says so the client keeps the connection and sends its
+// next request (its sign-in, usually) on it, to no answer.
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Serve the real router on a local port, for requests written by hand.
+async fn serve_on_a_socket(pool: PgPool) -> std::net::SocketAddr {
+    let app = app_router(setup_test_state(pool).await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind a local port");
+    let address = listener.local_addr().expect("No local address");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("API server failed");
+    });
+    address
+}
+
+/// One response: its head in lowercase, and its body.
+async fn read_response(stream: &mut TcpStream) -> (String, String) {
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let n = stream.read(&mut buffer).await.expect("Failed to read");
+        assert!(n > 0, "the connection closed before a response arrived");
+        received.extend_from_slice(&buffer[..n]);
+    };
+    let head = String::from_utf8_lossy(&received[..head_end]).to_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map(|value| value.trim().parse().expect("content-length is a number"))
+        .unwrap_or(0);
+    while received.len() < head_end + length {
+        let n = stream.read(&mut buffer).await.expect("Failed to read");
+        assert!(n > 0, "the connection closed in the middle of a response");
+        received.extend_from_slice(&buffer[..n]);
+    }
+    let body = String::from_utf8_lossy(&received[head_end..head_end + length]).to_string();
+    (head, body)
+}
+
+/// Whether the server has closed the connection (within two seconds).
+async fn server_closed(stream: &mut TcpStream) -> bool {
+    let mut buffer = [0u8; 64];
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buffer)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+const WORKFLOW_BODY: &str = r#"{"definition_name": "none", "input": {}}"#;
+
+fn post_workflow_head(token: &str) -> String {
+    format!(
+        "POST /api/v1/workflows HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        WORKFLOW_BODY.len()
+    )
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn a_request_refused_before_its_body_arrives_says_the_connection_closes(pool: PgPool) {
+    let address = serve_on_a_socket(pool).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+
+    // The head only: the body has not been sent when the server answers
+    stream
+        .write_all(post_workflow_head("not-a-token").as_bytes())
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+
+    assert!(head.starts_with("http/1.1 401"), "{head}");
+    assert!(head.contains("connection: close"), "{head}");
+    assert!(server_closed(&mut stream).await);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn a_refused_request_whose_body_arrived_says_the_connection_closes_too(pool: PgPool) {
+    let address = serve_on_a_socket(pool).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+
+    let request = post_workflow_head("not-a-token") + WORKFLOW_BODY;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let (head, _) = read_response(&mut stream).await;
+
+    assert!(head.starts_with("http/1.1 401"), "{head}");
+    assert!(head.contains("connection: close"), "{head}");
+    assert!(server_closed(&mut stream).await);
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn a_refused_request_without_a_body_keeps_its_connection(pool: PgPool) {
+    let address = serve_on_a_socket(pool).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+
+    stream
+        .write_all(
+            b"GET /api/v1/workflows HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer not-a-token\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("http/1.1 401"), "{head}");
+    assert!(!head.contains("connection: close"), "{head}");
+
+    // The same connection answers the next request
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+}
+
+#[sqlx::test(migrations = "../migrations")]
+async fn an_accepted_request_with_a_body_keeps_its_connection(pool: PgPool) {
+    let address = serve_on_a_socket(pool).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+
+    let sign_in = r#"{"grant_type": "client_credentials", "client_id": "test-client", "client_secret": "test-secret"}"#;
+    let request = format!(
+        "POST /api/v1/oauth/token HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{sign_in}",
+        sign_in.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let (head, body) = read_response(&mut stream).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // No such definition, so the handler refuses it: after the middleware let it in
+    let request = post_workflow_head(&token) + WORKFLOW_BODY;
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    assert!(!head.contains("connection: close"), "{head}");
+
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, _) = read_response(&mut stream).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+}

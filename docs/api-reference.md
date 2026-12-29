@@ -1601,6 +1601,8 @@ All endpoints return structured error responses:
 }
 ```
 
+A 401 to a request that has a body is sent with `Connection: close` (on HTTP/1), and the server closes the connection after it: the request was refused before its body was read. A client signs in and sends the request again on a new connection, which an HTTP client that reuses connections does by itself once it is told.
+
 **404 Not Found**:
 ```json
 {
