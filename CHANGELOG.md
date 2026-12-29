@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A request refused with 401 says that its connection closes (#110).** The
+  authentication middleware refuses a request without reading its body, and
+  when the body had not arrived by then the server closed the connection
+  after the 401 without saying so. A client that reuses connections kept it,
+  sent its next request on it (its sign-in, as a rule) and got no answer:
+  `Server disconnected without sending a response` in the Python SDK, at the
+  moment a token expired. It was a race, seen once in that SDK's tests. A 401
+  to a request that has a body now carries `Connection: close`, so the client
+  opens a new connection for what it sends next. A refused request without a
+  body keeps its connection, as does every request that is let in.
+
 ## [0.17.0] - 2026-12-28
 
 ### Added
